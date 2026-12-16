@@ -1647,7 +1647,7 @@ class LocalStreamProxy(
         var activeResumeResp: Response? = null
         var resumeAttempts = 0
         val cache = resumeByteCache
-        val shortTerm = if (recordShortTerm && startOffset == 0L && mediaSourceId.isNotBlank() && totalLength > 0L) shortTermRangeCache else null
+        val shortTerm = if (recordShortTerm && mediaSourceId.isNotBlank() && totalLength > 0L) shortTermRangeCache else null
         val stFile = shortTerm?.createStagingFile(itemId, mediaSourceId)
         var stFos: FileOutputStream? = null
         var stWritten = 0L

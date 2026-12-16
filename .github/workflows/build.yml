@@ -32,7 +32,24 @@ jobs:
           cache-read-only: false
 
       - name: Run release unit tests and build unsigned APK
-        run: gradle testReleaseUnitTest assembleRelease --no-daemon
+        run: |
+          set -o pipefail
+          gradle testReleaseUnitTest assembleRelease --no-daemon 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Publish CI error log on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          git config user.name 'Liuguang Build Relay'
+          git config user.email 'build-relay@users.noreply.github.com'
+          git worktree add --detach "$RUNNER_TEMP/ci_err" HEAD
+          cd "$RUNNER_TEMP/ci_err"
+          git switch --orphan transfer/ci-error
+          git ls-files -z | xargs -0 -r git rm --cached -q --
+          tail -n 200 "$RUNNER_TEMP/build.log" > ci_error.txt || echo "no build.log" > ci_error.txt
+          git add ci_error.txt
+          git commit -m "ci-error: run_id=${GITHUB_RUN_ID}, sha=${GITHUB_SHA::12}"
+          git push -f origin HEAD:refs/heads/transfer/ci-error
 
       - name: Publish unsigned APK to transfer branch
         run: |
