@@ -323,6 +323,7 @@ class PlayerController(
         }
         instance.setOptionString("demuxer-max-bytes", "64MiB")
         instance.setOptionString("demuxer-max-back-bytes", "32MiB")
+        instance.setOptionString("stream-buffer-size", "1MiB")
         instance.setOptionString("network-timeout", "20")
         instance.setOptionString("sub-auto", "no")
         instance.setOptionString("sub-font", "Droid Sans Fallback")

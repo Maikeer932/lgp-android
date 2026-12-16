@@ -927,9 +927,10 @@ class LocalStreamProxy(
                         if (it.code == 206 || it.code == 200) {
                             val bodyStream = it.body?.byteStream()
                             if (bodyStream != null) {
+                                out.flush()
                                 streamAndCacheBody(
                                     bodyStream = bodyStream,
-                                    out = out,
+                                    out = client.getOutputStream(),
                                     call = activeRemCall,
                                     itemId = itemId,
                                     route = route,
@@ -966,7 +967,7 @@ class LocalStreamProxy(
         try {
             client.tcpNoDelay = true
             try {
-                client.sendBufferSize = 512 * 1024
+                client.sendBufferSize = 1024 * 1024
                 client.receiveBufferSize = 256 * 1024
             } catch (_: Exception) {
             }
@@ -1127,9 +1128,10 @@ class LocalStreamProxy(
                                 if (resp.code == 206) {
                                     val bodyStream = resp.body?.byteStream()
                                     if (bodyStream != null) {
+                                        out.flush()
                                         streamAndCacheBody(
                                             bodyStream = bodyStream,
-                                            out = out,
+                                            out = client.getOutputStream(),
                                             call = call,
                                             itemId = itemId,
                                             route = route,
@@ -1236,9 +1238,10 @@ class LocalStreamProxy(
                                     val bodyStream = resp.body?.byteStream()
                                     if (bodyStream != null) {
                                         recordKnownStreamMeta(itemId, route.mediaSourceId, plan.totalLength, resp.header("Content-Type") ?: plan.meta.contentType)
+                                        out.flush()
                                         streamAndCacheBody(
                                             bodyStream = bodyStream,
-                                            out = out,
+                                            out = client.getOutputStream(),
                                             call = call,
                                             itemId = itemId,
                                             route = route,
@@ -1349,9 +1352,10 @@ class LocalStreamProxy(
                         if (resp.code == 200 || resp.code == 206) {
                             recordKnownStreamMeta(itemId, route.mediaSourceId, totalLen, resp.header("Content-Type"))
                         }
+                        out.flush()
                         streamAndCacheBody(
                             bodyStream = bodyStream,
-                            out = out,
+                            out = client.getOutputStream(),
                             call = call,
                             itemId = itemId,
                             route = route,
@@ -1634,7 +1638,7 @@ class LocalStreamProxy(
 
     private fun streamAndCacheBody(
         bodyStream: java.io.InputStream,
-        out: BufferedOutputStream,
+        out: java.io.OutputStream,
         call: Call,
         itemId: String,
         route: StreamRoute,
@@ -1662,8 +1666,8 @@ class LocalStreamProxy(
         val stMax = min(ShortTermRangeCache.DEFAULT_MAX_BYTES_PER_ITEM, 2L * 1024L * 1024L)
         val resumeWriteCutoff = 2L * 1024L * 1024L
 
-        // 64KB 池化零拷贝双缓冲：把 Okio 8KB 碎片聚合成 64KB 大块再跨线程交付，消除每 8KB 一次的 copyOf/GC/flush
-        val chunkSize = 64 * 1024
+        // 128KB 池化零拷贝双缓冲：把 Okio 8KB 碎片聚合成 128KB 大块直接写入底层 SocketOutputStream，零二次拷贝/GC
+        val chunkSize = 128 * 1024
         val poolSlots = 32
         val freePool = ArrayBlockingQueue<ByteArray>(poolSlots)
         repeat(poolSlots) { freePool.offer(ByteArray(chunkSize)) }
@@ -2005,7 +2009,7 @@ private class HighThroughputSocketFactory(
     private fun tune(socket: Socket): Socket = socket.apply {
         try {
             tcpNoDelay = true
-            receiveBufferSize = 1024 * 1024
+            receiveBufferSize = 2 * 1024 * 1024
         } catch (_: Exception) {
         }
     }
