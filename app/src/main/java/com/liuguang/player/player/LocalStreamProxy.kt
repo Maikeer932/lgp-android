@@ -217,6 +217,7 @@ class LocalStreamProxy(
 ) {
     private val streamClient: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(okhttp3.ConnectionPool(6, 5, TimeUnit.MINUTES))
         .dispatcher(
             okhttp3.Dispatcher().apply {
                 maxRequests = 32
@@ -1646,11 +1647,11 @@ class LocalStreamProxy(
         var activeResumeResp: Response? = null
         var resumeAttempts = 0
         val cache = resumeByteCache
-        val shortTerm = if (recordShortTerm && mediaSourceId.isNotBlank() && totalLength > 0L) shortTermRangeCache else null
+        val shortTerm = if (recordShortTerm && startOffset == 0L && mediaSourceId.isNotBlank() && totalLength > 0L) shortTermRangeCache else null
         val stFile = shortTerm?.createStagingFile(itemId, mediaSourceId)
         var stFos: FileOutputStream? = null
         var stWritten = 0L
-        val stMax = ShortTermRangeCache.DEFAULT_MAX_BYTES_PER_ITEM
+        val stMax = min(ShortTermRangeCache.DEFAULT_MAX_BYTES_PER_ITEM, 2L * 1024L * 1024L)
         try {
             if (stFile != null) {
                 stFos = FileOutputStream(stFile)

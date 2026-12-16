@@ -139,7 +139,7 @@ class PlaybackStarterTest {
     fun resumeDisablesInitialReadaheadAnd403RetriesExactlyOnce() {
         assertEquals("0", PlaybackReadaheadPolicy.initialReadaheadSecs(120.0))
         assertEquals("0", PlaybackReadaheadPolicy.initialReadaheadSecs(0.5))
-        assertEquals("5", PlaybackReadaheadPolicy.initialReadaheadSecs(0.0))
+        assertEquals("30", PlaybackReadaheadPolicy.initialReadaheadSecs(0.0))
 
         assertTrue(Http403RetryPolicy.shouldRetryAfterEndFileError(403, alreadyRetried = false))
         assertFalse(Http403RetryPolicy.shouldRetryAfterEndFileError(403, alreadyRetried = true))

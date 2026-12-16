@@ -294,7 +294,7 @@ class PlayerController(
         instance.setOptionString("vd-lavc-dr", "yes")
 
         // Startup optimization: lighter initial readahead & faster MKV/MP4 probing (connection reuse handled by LocalStreamProxy)
-        instance.setOptionString("demuxer-readahead-secs", "5")
+        instance.setOptionString("demuxer-readahead-secs", PlaybackReadaheadPolicy.NORMAL_READAHEAD_SECS)
         instance.setOptionString("demuxer-lavf-probesize", "2097152")
         instance.setOptionString("demuxer-lavf-analyzeduration", "1.5")
         instance.setOptionString("cache-pause-initial", "no")
@@ -498,7 +498,7 @@ class PlayerController(
                 }
                 val initialReadahead = PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec)
                 instance.setPropertyString("demuxer-readahead-secs", initialReadahead)
-                pendingRestoreReadaheadAfterRestart = startPositionSec > 0.0
+                pendingRestoreReadaheadAfterRestart = startPositionSec > 0.0 || customMaxCacheEnabled
                 if (startPositionSec > 1.0) {
                     instance.setOptionString("start", "+${startPositionSec.toLong()}")
                 } else {
@@ -573,7 +573,7 @@ class PlayerController(
             val instance = mpv ?: return
             if (released) return
             prerollFileLoadedFlag = false
-            pendingRestoreReadaheadAfterRestart = false
+            pendingRestoreReadaheadAfterRestart = startPositionSec > 0.0 || customMaxCacheEnabled
             try {
                 instance.setPropertyString("vo", "null")
                 instance.setPropertyString(
