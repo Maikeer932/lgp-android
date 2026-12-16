@@ -16,6 +16,7 @@ import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import javax.net.SocketFactory
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
@@ -219,6 +220,7 @@ class LocalStreamProxy(
 ) {
     private val streamClient: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
+        .socketFactory(HighThroughputSocketFactory())
         .dispatcher(
             okhttp3.Dispatcher().apply {
                 maxRequests = 32
@@ -1646,7 +1648,6 @@ class LocalStreamProxy(
         recordShortTerm: Boolean = false,
         onCallReplaced: (Call) -> Unit = {},
     ) {
-        val buf = ByteArray(STREAM_BUFFER_SIZE)
         var cursor = startOffset
         var currentBodyStream = bodyStream
         var currentCall = call
@@ -1659,9 +1660,14 @@ class LocalStreamProxy(
         var stFos: FileOutputStream? = null
         var stWritten = 0L
         val stMax = min(ShortTermRangeCache.DEFAULT_MAX_BYTES_PER_ITEM, 2L * 1024L * 1024L)
+        val resumeWriteCutoff = 2L * 1024L * 1024L
 
-        // 读写并行双缓冲：读线程全速抽干上游 HTTP/1.1 socket，写线程并行喂给本地 mpv，互不阻塞
-        val pipeQueue = ArrayBlockingQueue<Pair<ByteArray, Int>>(48)
+        // 64KB 池化零拷贝双缓冲：把 Okio 8KB 碎片聚合成 64KB 大块再跨线程交付，消除每 8KB 一次的 copyOf/GC/flush
+        val chunkSize = 64 * 1024
+        val poolSlots = 32
+        val freePool = ArrayBlockingQueue<ByteArray>(poolSlots)
+        repeat(poolSlots) { freePool.offer(ByteArray(chunkSize)) }
+        val pipeQueue = ArrayBlockingQueue<Pair<ByteArray, Int>>(poolSlots + 2)
         val eofSentinel = ByteArray(0) to -1
         val downstreamErrRef = AtomicReference<IOException?>(null)
         val writerFuture = partialUpstreamExecutor.submit {
@@ -1673,10 +1679,12 @@ class LocalStreamProxy(
                         out.flush()
                         break
                     }
-                    out.write(item.first, 0, len)
+                    val data = item.first
+                    out.write(data, 0, len)
                     if (pipeQueue.isEmpty()) {
                         out.flush()
                     }
+                    freePool.offer(data)
                 }
             } catch (e: IOException) {
                 downstreamErrRef.compareAndSet(null, e)
@@ -1691,115 +1699,141 @@ class LocalStreamProxy(
             if (stFile != null) {
                 stFos = FileOutputStream(stFile)
             }
+            var isFirstChunk = true
             while (true) {
                 downstreamErrRef.get()?.let { throw it }
-                var upstreamError = false
-                val read = try {
-                    currentBodyStream.read(buf)
-                } catch (readErr: IOException) {
+                var buf: ByteArray? = null
+                while (buf == null) {
                     downstreamErrRef.get()?.let { throw it }
-                    if (currentCall.isCanceled()) throw readErr
-                    upstreamError = true
-                    -1
+                    buf = freePool.poll(100, TimeUnit.MILLISECONDS)
                 }
-                val truncatedEof = !upstreamError && read == -1 &&
-                    expectedEndInclusive >= 0L && cursor <= expectedEndInclusive
 
-                if (upstreamError || truncatedEof) {
-                    val canResume = !route.isPreroll &&
-                        !currentCall.isCanceled() &&
-                        downstreamErrRef.get() == null &&
-                        resumeAttempts < MAX_MIDSTREAM_RESUME_ATTEMPTS &&
-                        (expectedEndInclusive < 0L || cursor <= expectedEndInclusive)
-                    if (canResume) {
-                        resumeAttempts++
-                        try {
-                            activeResumeResp?.close()
-                        } catch (_: Exception) {
+                // 聚合 Okio 8KB 碎片直到攒满 64KB（首块满 16KB 立刻发出保证首字节零延迟）
+                var filled = 0
+                var hitEofOrErr = false
+                var upstreamError = false
+                val targetFill = if (isFirstChunk) 16 * 1024 else chunkSize
+                while (filled < targetFill) {
+                    val n = try {
+                        currentBodyStream.read(buf, filled, buf.size - filled)
+                    } catch (readErr: IOException) {
+                        downstreamErrRef.get()?.let { throw it }
+                        if (currentCall.isCanceled()) throw readErr
+                        upstreamError = true
+                        hitEofOrErr = true
+                        -1
+                    }
+                    if (n <= 0) {
+                        hitEofOrErr = true
+                        break
+                    }
+                    filled += n
+                }
+
+                if (filled > 0) {
+                    isFirstChunk = false
+                    upstreamBytesTransferred.addAndGet(filled.toLong())
+                    itemBytesForwarded[itemId]?.addAndGet(filled.toLong())
+                    recordNetworkBytes(itemId, filled.toLong())
+
+                    if (stFos != null && stWritten < stMax) {
+                        val take = min(filled.toLong(), stMax - stWritten).toInt()
+                        if (take > 0) {
+                            try {
+                                stFos.write(buf, 0, take)
+                                stWritten += take.toLong()
+                            } catch (_: Exception) {
+                                try {
+                                    stFos.close()
+                                } catch (_: Exception) {
+                                }
+                                stFos = null
+                            }
                         }
-                        activeResumeResp = null
-                        val nextRange = if (expectedEndInclusive >= 0L) {
-                            "bytes=$cursor-$expectedEndInclusive"
-                        } else {
-                            "bytes=$cursor-"
+                    }
+                    // 仅前 2MB 头部写入 ResumeByteCache，正片长流不再与 mpv cache-on-disk 争抢闪存 I/O 与堆拷贝
+                    if (cache != null && cursor < resumeWriteCutoff && mediaSourceId.isNotBlank() && totalLength > 0L) {
+                        enqueueCacheWrite(
+                            itemId = itemId,
+                            mediaSourceId = mediaSourceId,
+                            offset = cursor,
+                            data = buf,
+                            len = filled,
+                            etag = etag,
+                            lastMod = lastMod,
+                            totalLength = totalLength,
+                            contentType = contentType,
+                        )
+                    }
+
+                    cursor += filled.toLong()
+                    while (true) {
+                        downstreamErrRef.get()?.let { throw it }
+                        if (pipeQueue.offer(buf to filled, 100, TimeUnit.MILLISECONDS)) {
+                            break
                         }
-                        val resumed = try {
-                            executeUpstreamWithRecovery(
-                                itemId = itemId,
-                                initialRoute = route,
-                                method = "GET",
-                                rangeHeader = nextRange,
-                                ifRangeHeader = null,
-                                onCallCreated = { newCall ->
-                                    currentCall = newCall
-                                    currentCallRef.set(newCall)
-                                    onCallReplaced(newCall)
-                                },
-                            )
-                        } catch (_: Exception) {
-                            null
-                        }
-                        if (resumed != null) {
-                            val (_, nextResp) = resumed
-                            val resumedStart = parseContentRangeStart(nextResp.header("Content-Range"))
-                            val nextStream = if (nextResp.code == 206 && resumedStart == cursor) {
-                                nextResp.body?.byteStream()
+                    }
+                } else {
+                    freePool.offer(buf)
+                }
+
+                if (hitEofOrErr) {
+                    val truncatedEof = !upstreamError &&
+                        expectedEndInclusive >= 0L && cursor <= expectedEndInclusive
+                    if (upstreamError || truncatedEof) {
+                        val canResume = !route.isPreroll &&
+                            !currentCall.isCanceled() &&
+                            downstreamErrRef.get() == null &&
+                            resumeAttempts < MAX_MIDSTREAM_RESUME_ATTEMPTS &&
+                            (expectedEndInclusive < 0L || cursor <= expectedEndInclusive)
+                        if (canResume) {
+                            resumeAttempts++
+                            try {
+                                activeResumeResp?.close()
+                            } catch (_: Exception) {
+                            }
+                            activeResumeResp = null
+                            val nextRange = if (expectedEndInclusive >= 0L) {
+                                "bytes=$cursor-$expectedEndInclusive"
                             } else {
+                                "bytes=$cursor-"
+                            }
+                            val resumed = try {
+                                executeUpstreamWithRecovery(
+                                    itemId = itemId,
+                                    initialRoute = route,
+                                    method = "GET",
+                                    rangeHeader = nextRange,
+                                    ifRangeHeader = null,
+                                    onCallCreated = { newCall ->
+                                        currentCall = newCall
+                                        currentCallRef.set(newCall)
+                                        onCallReplaced(newCall)
+                                    },
+                                )
+                            } catch (_: Exception) {
                                 null
                             }
-                            if (nextStream != null) {
-                                activeResumeResp = nextResp
-                                currentBodyStream = nextStream
-                                continue
-                            } else {
-                                nextResp.close()
+                            if (resumed != null) {
+                                val (_, nextResp) = resumed
+                                val resumedStart = parseContentRangeStart(nextResp.header("Content-Range"))
+                                val nextStream = if (nextResp.code == 206 && resumedStart == cursor) {
+                                    nextResp.body?.byteStream()
+                                } else {
+                                    null
+                                }
+                                if (nextStream != null) {
+                                    activeResumeResp = nextResp
+                                    currentBodyStream = nextStream
+                                    continue
+                                } else {
+                                    nextResp.close()
+                                }
                             }
                         }
                     }
                     break
                 }
-
-                if (read == -1) break
-                upstreamBytesTransferred.addAndGet(read.toLong())
-                itemBytesForwarded[itemId]?.addAndGet(read.toLong())
-                recordNetworkBytes(itemId, read.toLong())
-
-                val chunkCopy = buf.copyOf(read)
-                while (true) {
-                    downstreamErrRef.get()?.let { throw it }
-                    if (pipeQueue.offer(chunkCopy to read, 100, TimeUnit.MILLISECONDS)) {
-                        break
-                    }
-                }
-                if (stFos != null && stWritten < stMax) {
-                    val take = min(read.toLong(), stMax - stWritten).toInt()
-                    if (take > 0) {
-                        try {
-                            stFos.write(chunkCopy, 0, take)
-                            stWritten += take.toLong()
-                        } catch (_: Exception) {
-                            try {
-                                stFos.close()
-                            } catch (_: Exception) {
-                            }
-                            stFos = null
-                        }
-                    }
-                }
-                if (cache != null && mediaSourceId.isNotBlank() && totalLength > 0L) {
-                    enqueueCacheWrite(
-                        itemId = itemId,
-                        mediaSourceId = mediaSourceId,
-                        offset = cursor,
-                        data = chunkCopy,
-                        len = read,
-                        etag = etag,
-                        lastMod = lastMod,
-                        totalLength = totalLength,
-                        contentType = contentType,
-                    )
-                }
-                cursor += read.toLong()
             }
         } finally {
             if (downstreamErrRef.get() == null) {
@@ -1959,4 +1993,28 @@ class LocalStreamProxy(
         private fun generateToken(): String =
             UUID.randomUUID().toString().replace("-", "")
     }
+}
+
+/**
+ * Wraps the default SocketFactory so upstream HTTP/1.1 stream sockets start with a 1 MiB
+ * TCP receive buffer and TCP_NODELAY, avoiding small default SO_RCVBUF caps on high-RTT links.
+ */
+private class HighThroughputSocketFactory(
+    private val delegate: SocketFactory = SocketFactory.getDefault(),
+) : SocketFactory() {
+    private fun tune(socket: Socket): Socket = socket.apply {
+        try {
+            tcpNoDelay = true
+            receiveBufferSize = 1024 * 1024
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun createSocket(): Socket = tune(delegate.createSocket())
+    override fun createSocket(host: String?, port: Int): Socket = tune(delegate.createSocket(host, port))
+    override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+        tune(delegate.createSocket(host, port, localHost, localPort))
+    override fun createSocket(host: InetAddress?, port: Int): Socket = tune(delegate.createSocket(host, port))
+    override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+        tune(delegate.createSocket(address, port, localAddress, localPort))
 }
