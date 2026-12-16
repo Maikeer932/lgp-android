@@ -18,6 +18,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -30,6 +31,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 
 data class ProxyConnectionStats(
@@ -217,7 +219,6 @@ class LocalStreamProxy(
 ) {
     private val streamClient: OkHttpClient = baseClient.newBuilder()
         .protocols(listOf(Protocol.HTTP_1_1))
-        .connectionPool(okhttp3.ConnectionPool(6, 5, TimeUnit.MINUTES))
         .dispatcher(
             okhttp3.Dispatcher().apply {
                 maxRequests = 32
@@ -962,6 +963,11 @@ class LocalStreamProxy(
         var upstreamCall: Call? = null
         try {
             client.tcpNoDelay = true
+            try {
+                client.sendBufferSize = 512 * 1024
+                client.receiveBufferSize = 256 * 1024
+            } catch (_: Exception) {
+            }
             client.soTimeout = 30_000
             val reader = BufferedReader(InputStreamReader(BufferedInputStream(client.getInputStream()), Charsets.ISO_8859_1))
             val requestLine = reader.readLine() ?: return
@@ -1644,6 +1650,7 @@ class LocalStreamProxy(
         var cursor = startOffset
         var currentBodyStream = bodyStream
         var currentCall = call
+        val currentCallRef = AtomicReference<Call>(call)
         var activeResumeResp: Response? = null
         var resumeAttempts = 0
         val cache = resumeByteCache
@@ -1652,15 +1659,45 @@ class LocalStreamProxy(
         var stFos: FileOutputStream? = null
         var stWritten = 0L
         val stMax = min(ShortTermRangeCache.DEFAULT_MAX_BYTES_PER_ITEM, 2L * 1024L * 1024L)
+
+        // 读写并行双缓冲：读线程全速抽干上游 HTTP/1.1 socket，写线程并行喂给本地 mpv，互不阻塞
+        val pipeQueue = ArrayBlockingQueue<Pair<ByteArray, Int>>(48)
+        val eofSentinel = ByteArray(0) to -1
+        val downstreamErrRef = AtomicReference<IOException?>(null)
+        val writerFuture = partialUpstreamExecutor.submit {
+            try {
+                while (true) {
+                    val item = pipeQueue.take()
+                    val len = item.second
+                    if (len < 0) {
+                        out.flush()
+                        break
+                    }
+                    out.write(item.first, 0, len)
+                    if (pipeQueue.isEmpty()) {
+                        out.flush()
+                    }
+                }
+            } catch (e: IOException) {
+                downstreamErrRef.compareAndSet(null, e)
+                currentCallRef.get()?.cancel()
+                pipeQueue.clear()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
         try {
             if (stFile != null) {
                 stFos = FileOutputStream(stFile)
             }
             while (true) {
+                downstreamErrRef.get()?.let { throw it }
                 var upstreamError = false
                 val read = try {
                     currentBodyStream.read(buf)
                 } catch (readErr: IOException) {
+                    downstreamErrRef.get()?.let { throw it }
                     if (currentCall.isCanceled()) throw readErr
                     upstreamError = true
                     -1
@@ -1671,6 +1708,7 @@ class LocalStreamProxy(
                 if (upstreamError || truncatedEof) {
                     val canResume = !route.isPreroll &&
                         !currentCall.isCanceled() &&
+                        downstreamErrRef.get() == null &&
                         resumeAttempts < MAX_MIDSTREAM_RESUME_ATTEMPTS &&
                         (expectedEndInclusive < 0L || cursor <= expectedEndInclusive)
                     if (canResume) {
@@ -1694,6 +1732,7 @@ class LocalStreamProxy(
                                 ifRangeHeader = null,
                                 onCallCreated = { newCall ->
                                     currentCall = newCall
+                                    currentCallRef.set(newCall)
                                     onCallReplaced(newCall)
                                 },
                             )
@@ -1724,18 +1763,19 @@ class LocalStreamProxy(
                 upstreamBytesTransferred.addAndGet(read.toLong())
                 itemBytesForwarded[itemId]?.addAndGet(read.toLong())
                 recordNetworkBytes(itemId, read.toLong())
-                // Forward to mpv FIRST with zero blocking disk I/O on the hot path
-                try {
-                    out.write(buf, 0, read)
-                } catch (downstreamErr: IOException) {
-                    currentCall.cancel()
-                    throw downstreamErr
+
+                val chunkCopy = buf.copyOf(read)
+                while (true) {
+                    downstreamErrRef.get()?.let { throw it }
+                    if (pipeQueue.offer(chunkCopy to read, 100, TimeUnit.MILLISECONDS)) {
+                        break
+                    }
                 }
                 if (stFos != null && stWritten < stMax) {
                     val take = min(read.toLong(), stMax - stWritten).toInt()
                     if (take > 0) {
                         try {
-                            stFos.write(buf, 0, take)
+                            stFos.write(chunkCopy, 0, take)
                             stWritten += take.toLong()
                         } catch (_: Exception) {
                             try {
@@ -1751,7 +1791,7 @@ class LocalStreamProxy(
                         itemId = itemId,
                         mediaSourceId = mediaSourceId,
                         offset = cursor,
-                        data = buf,
+                        data = chunkCopy,
                         len = read,
                         etag = etag,
                         lastMod = lastMod,
@@ -1762,6 +1802,20 @@ class LocalStreamProxy(
                 cursor += read.toLong()
             }
         } finally {
+            if (downstreamErrRef.get() == null) {
+                try {
+                    pipeQueue.offer(eofSentinel, 2, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            } else {
+                writerFuture.cancel(true)
+            }
+            try {
+                writerFuture.get(3, TimeUnit.SECONDS)
+            } catch (_: Exception) {
+                writerFuture.cancel(true)
+            }
             try {
                 activeResumeResp?.close()
             } catch (_: Exception) {
@@ -1894,7 +1948,7 @@ class LocalStreamProxy(
         private const val UPSTREAM_RETRY_BACKOFF_MS = 250L
         private const val MAX_RETRY_AFTER_BACKOFF_MS = 2_000L
         private const val MAX_MIDSTREAM_RESUME_ATTEMPTS = 2
-        private const val STREAM_BUFFER_SIZE = 256 * 1024
+        private const val STREAM_BUFFER_SIZE = 128 * 1024
         private val PASSTHROUGH_HEADERS = listOf(
             "Content-Type",
             "Content-Length",

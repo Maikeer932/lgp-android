@@ -61,7 +61,7 @@ object PlaybackPrefetchPolicy {
 }
 
 object PlaybackReadaheadPolicy {
-    const val NORMAL_READAHEAD_SECS = "30"
+    const val NORMAL_READAHEAD_SECS = "5"
     const val RESUME_INITIAL_READAHEAD_SECS = "0"
 
     /**
