@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="20.4"
+        android:translateY="20.4"
+        android:scaleX="0.56"
+        android:scaleY="0.56">
+        <!-- L 字母（修长抛光银白渐变） -->
+        <path
+            android:pathData="M26,34 V82 H44"
+            android:strokeWidth="12.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="26"
+                    android:startY="32"
+                    android:endX="44"
+                    android:endY="86">
+                    <item android:offset="0.0" android:color="#FFFFFFFF" />
+                    <item android:offset="0.7" android:color="#FFF0F3FA" />
+                    <item android:offset="1.0" android:color="#FFCFD8EC" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- G 字母主体 -->
+        <path
+            android:pathData="M91,42 A20,20 0 1,0 96,65 H80"
+            android:strokeWidth="12.5"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="62"
+                    android:startY="32"
+                    android:endX="96"
+                    android:endY="86">
+                    <item android:offset="0.0" android:color="#FFFFFFFF" />
+                    <item android:offset="0.7" android:color="#FFF0F3FA" />
+                    <item android:offset="1.0" android:color="#FFCFD8EC" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- 精致切割缝（贴合深色底，让流光丝带自然穿梭） -->
+        <path
+            android:pathData="M11,96 C38,90 73,68 103,26"
+            android:strokeColor="#FF0D0F17"
+            android:strokeWidth="10"
+            android:strokeLineCap="round" />
+
+        <!-- 流光外层柔和光晕 -->
+        <path
+            android:pathData="M11,96 C38,90 73,68 103,26"
+            android:strokeWidth="9.5"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="11"
+                    android:startY="96"
+                    android:endX="103"
+                    android:endY="26">
+                    <item android:offset="0.0" android:color="#304B8DFF" />
+                    <item android:offset="0.5" android:color="#40A46BFF" />
+                    <item android:offset="1.0" android:color="#48FF88BC" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- 流光核心丝带（钴蓝 → 紫晶 → 樱粉 → 星芒白金） -->
+        <path
+            android:pathData="M11,96 C38,90 73,68 103,26"
+            android:strokeWidth="5.2"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="11"
+                    android:startY="96"
+                    android:endX="103"
+                    android:endY="26">
+                    <item android:offset="0.0" android:color="#FF4B8DFF" />
+                    <item android:offset="0.45" android:color="#FFA26BFF" />
+                    <item android:offset="0.82" android:color="#FFFF7EB3" />
+                    <item android:offset="1.0" android:color="#FFFFE4F0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- G 横杠压回流光之上，保持字母极高辨识度 -->
+        <path
+            android:pathData="M80,65 H96"
+            android:strokeWidth="12.5"
+            android:strokeLineCap="round">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="80"
+                    android:startY="65"
+                    android:endX="96"
+                    android:endY="65">
+                    <item android:offset="0.0" android:color="#FFF4F6FC" />
+                    <item android:offset="1.0" android:color="#FFD6DEF0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- 右上角四芒星柔光底晕 -->
+        <path
+            android:fillColor="#45FF9ECA"
+            android:pathData="M104,10 L106.6,18.4 L115,21 L106.6,23.6 L104,32 L101.4,23.6 L93,21 L101.4,18.4 Z" />
+
+        <!-- 右上角精致锐利星芒核心 -->
+        <path
+            android:fillColor="#FFFFF0F7"
+            android:pathData="M104,13.5 L105.6,19.4 L111.5,21 L105.6,22.6 L104,28.5 L102.4,22.6 L96.5,21 L102.4,19.4 Z" />
+    </group>
+</vector>

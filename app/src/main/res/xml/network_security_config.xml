@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Users may explicitly add HTTP Emby servers (with an in-app cleartext warning). -->
+    <base-config cleartextTrafficPermitted="true" />
+    <!-- Never allow cleartext traffic for our own domain. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">dqx99999.shop</domain>
+    </domain-config>
+</network-security-config>

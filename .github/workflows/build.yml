@@ -1,0 +1,63 @@
+name: Build Liuguang Android Player
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-player:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.3'
+          cache-read-only: false
+
+      - name: Run release unit tests and build unsigned APK
+        run: gradle testReleaseUnitTest assembleRelease --no-daemon
+
+      - name: Publish unsigned APK to transfer branch
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)
+          test -n "$APP_VERSION"
+          APK_SRC="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$APK_SRC"
+          OUT_NAME="liuguang-player-${APP_VERSION}-unsigned.apk"
+
+          git config user.name 'Liuguang Build Relay'
+          git config user.email 'build-relay@users.noreply.github.com'
+          git worktree add --detach "$RUNNER_TEMP/carrier" HEAD
+          cd "$RUNNER_TEMP/carrier"
+          git switch --orphan transfer/liuguang-player-apk
+          git ls-files -z | xargs -0 -r git rm --cached -q --
+
+          cp "$GITHUB_WORKSPACE/$APK_SRC" "./$OUT_NAME"
+          sha256sum "$OUT_NAME" > SHA256SUMS
+          SCREENSHOT_SRC="$GITHUB_WORKSPACE/app/build/outputs/roborazzi"
+          if [ -d "$SCREENSHOT_SRC" ] && compgen -G "$SCREENSHOT_SRC/*.png" > /dev/null; then
+            mkdir -p "screenshots/${APP_VERSION}"
+            cp "$SCREENSHOT_SRC"/*.png "screenshots/${APP_VERSION}/"
+            git add "screenshots/${APP_VERSION}"
+          fi
+          git add "$OUT_NAME" SHA256SUMS
+          git commit -m "artifact: liuguang-player ${APP_VERSION} unsigned (run_id=${GITHUB_RUN_ID}, sha=${GITHUB_SHA::12})"
+          git push -f origin HEAD:refs/heads/transfer/liuguang-player-apk
