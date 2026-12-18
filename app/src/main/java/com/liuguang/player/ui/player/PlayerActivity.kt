@@ -1333,7 +1333,8 @@ class PlayerActivity : ComponentActivity() {
                 speedCatchUpCount = action.catchUpCount
                 speedTargetFps = action.targetFps
                 if (action.shouldCatchUpSeek) {
-                    controller.seekTo(action.catchUpTargetSec, exact = false)
+                    // 失控兜底才走到这：必须 exact，关键帧 seek 会先退回最近关键帧、跳得更远
+                    controller.seekTo(action.catchUpTargetSec, exact = true)
                 }
                 if (action.downgradedSpeed != null) {
                     val newSpd = if (speedSession.isLongPressActive) {
@@ -2639,7 +2640,7 @@ class PlayerActivity : ComponentActivity() {
                 )
                 PlayerSwitchRow(
                     title = "倍速解码丢帧 (decoder+vo)",
-                    subtitle = "倍速期间允许解码器丢帧，松手恢复 vo",
+                    subtitle = "默认开：倍速期间允许解码器丢帧保流畅，松手恢复 vo",
                     checked = speedFramedropDecoder,
                     onCheckedChange = onToggleSpeedFramedropDecoder,
                 )

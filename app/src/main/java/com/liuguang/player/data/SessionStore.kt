@@ -306,8 +306,9 @@ class SessionStore(context: Context) {
         prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, ms).apply()
     }
 
+    // 0.5.6 起默认开：倍速时解码跟不上就主动丢帧，比硬撑流畅；开关还在，可手动关
     fun isSpeedFramedropDecoderEnabled(): Boolean =
-        prefs.getBoolean(KEY_SPEED_FRAMEDROP_DECODER, false)
+        prefs.getBoolean(KEY_SPEED_FRAMEDROP_DECODER, true)
 
     fun setSpeedFramedropDecoderEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SPEED_FRAMEDROP_DECODER, enabled).apply()

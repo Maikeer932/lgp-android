@@ -23,9 +23,17 @@ data class SpeedMonitorAction(
 )
 
 /**
- * Monitors A/V sync drift and effective frame rate during speed-up playback (> 1.0x):
- * 1. Catch-up seek (absolute+keyframes) if |avsync| > 0.30s with 1s cooldown.
- * 2. Release align seek (absolute+exact) if |avsync| > 0.15s on release.
+ * Monitors A/V sync drift and effective frame rate during speed-up playback (> 1.0x).
+ *
+ * 0.5.6 起 seek 只兜失控，不再纠小漂移：mpv 的 video-sync=audio 本来就会靠丢帧把
+ * 同步收回来，而应用层 seek 本身就是用户感受到的卡顿（关键帧 seek 还会先退回最近的
+ * 关键帧，影视源 GOP 常见 4~10 秒）。旧阈值 0.30s/1s 冷却在倍速下几乎每秒都触发，
+ * 于是「卡、跳、卡、跳」；松手 0.15s 的 align seek 则是「松手回溯几秒」。
+ *
+ * 1. Emergency catch-up seek only if |avsync| > 1.5s for 2 consecutive samples,
+ *    with a 5s cooldown. Caller must seek exact, not keyframes.
+ * 2. Release align seek only if |avsync| > 1.0s; otherwise just restore speed and
+ *    let mpv resync on its own.
  * 3. Auto speed downgrade (3x -> 2x -> 1.5x) if estimatedVfFps / min(containerFps * speed, 60) < 0.8
  *    for 2 consecutive seconds; remembers the highest smooth speed for the current playback.
  */
@@ -40,9 +48,11 @@ class SpeedSyncGuard {
         private set
 
     private var lowFpsStartMs: Long = 0L
+    private var severeDriftSamples: Int = 0
 
     fun onLongPressStart() {
         lowFpsStartMs = 0L
+        severeDriftSamples = 0
     }
 
     fun initialLongPressSpeed(): Double = min(2.0, maxSmoothSpeedForPlayback)
@@ -54,10 +64,15 @@ class SpeedSyncGuard {
         var doCatchUp = false
         var catchUpTarget = 0.0
 
-        // 1. A/V sync drift catch-up (with 1s cooldown)
+        // 1. 失控兜底：漂移超 1.5s 且连续两次采样（约 1s）都没自己收回来，才 seek 一次。
+        //    正常倍速漂移交给 mpv 丢帧处理，这里不插手。
+        if (sample.activeSpeed > 1.0 && abs(sample.avsyncSec) > CATCHUP_AVSYNC_THRESHOLD_SEC) {
+            severeDriftSamples++
+        } else {
+            severeDriftSamples = 0
+        }
         if (
-            sample.activeSpeed > 1.0 &&
-            abs(sample.avsyncSec) > CATCHUP_AVSYNC_THRESHOLD_SEC &&
+            severeDriftSamples >= CATCHUP_CONSECUTIVE_SAMPLES &&
             sample.audioPtsSec > 0.0 &&
             (sample.nowMs - lastCatchUpMs) >= CATCHUP_COOLDOWN_MS
         ) {
@@ -65,6 +80,7 @@ class SpeedSyncGuard {
             catchUpTarget = sample.audioPtsSec
             lastCatchUpMs = sample.nowMs
             catchUpCount++
+            severeDriftSamples = 0
         }
 
         // 2. Auto speed downgrade if actual vf fps stays < 80% of target for 2 consecutive seconds
@@ -110,7 +126,8 @@ class SpeedSyncGuard {
 
     /**
      * Called right when the user releases long-press speed.
-     * Returns the exact audio PTS to seek to if |avsync| > 0.15s, or null if already in sync.
+     * 正常情况返回 null：只恢复速度，让 mpv 自己把同步收回来，seek 只会制造回溯感。
+     * 只有漂移大到超过 1.0s（mpv 短时间收不回来）才返回音频 PTS 做一次 exact seek。
      */
     fun evaluateReleaseAlign(
         avsyncSec: Double,
@@ -118,6 +135,7 @@ class SpeedSyncGuard {
         fallbackPosSec: Double,
     ): Double? {
         lowFpsStartMs = 0L
+        severeDriftSamples = 0
         if (abs(avsyncSec) <= RELEASE_ALIGN_AVSYNC_THRESHOLD_SEC) return null
         return if (audioPtsSec > 0.0) audioPtsSec else fallbackPosSec.coerceAtLeast(0.0)
     }
@@ -129,9 +147,10 @@ class SpeedSyncGuard {
     }
 
     companion object {
-        const val CATCHUP_AVSYNC_THRESHOLD_SEC = 0.30
-        const val CATCHUP_COOLDOWN_MS = 1_000L
-        const val RELEASE_ALIGN_AVSYNC_THRESHOLD_SEC = 0.15
+        const val CATCHUP_AVSYNC_THRESHOLD_SEC = 1.5
+        const val CATCHUP_CONSECUTIVE_SAMPLES = 2
+        const val CATCHUP_COOLDOWN_MS = 5_000L
+        const val RELEASE_ALIGN_AVSYNC_THRESHOLD_SEC = 1.0
         const val FPS_RATIO_THRESHOLD = 0.80
         const val FPS_LOW_DURATION_MS = 2_000L
         const val DISPLAY_FPS_CAP = 60.0

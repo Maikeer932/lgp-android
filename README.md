@@ -6,6 +6,7 @@
 - 当前线上版本以旧服 `/opt/lgplayer-dist/latest.json` 为准（本文更新时：0.2.0.1 / versionCode 19 已发布；0.2.0 / 18 启动即崩已撤回，见 PROGRESS 12-09 07:40）。
 - 品牌图标：方案 C 自适应图标（深底 `#121317` + 白色粗笔 LG + 蓝紫粉流光弧，含 Android 13 `monochrome` 主题层）；启动画面同底 `#0B0B0D` + 居中图标。
 - 0.5.0 起全部按钮统一为液态玻璃按钮（参考 liquid_glass_widgets：120° 方向光边 + 触点辉光 + 1.05 拉伸回弹），见 DESIGN.md §15。
+- 0.5.6 修长按倍速卡跳与松手回溯（`SpeedSyncGuard` 不再用 seek 纠小漂移，倍速解码丢帧默认开），见 [`CHANGELOG.md`](CHANGELOG.md)。
 - 界面设计规范：[`DESIGN.md`](DESIGN.md)（0.2.1 玻璃材质 + 预模糊氛围底 + 悬浮玻璃导航栏，含性能红线），新界面必须遵守。
 - 一起看房间服务（服务器端）：[`../ops/watch-room/README.md`](../ops/watch-room/README.md)。
 

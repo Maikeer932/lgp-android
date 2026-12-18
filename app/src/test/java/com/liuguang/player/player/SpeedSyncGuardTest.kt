@@ -9,76 +9,50 @@ import org.junit.Test
 
 class SpeedSyncGuardTest {
     @Test
-    fun triggersCatchUpOnDriftAboveThresholdWithOneSecondCooldown() {
+    fun normalSpeedDriftNeverSeeksAndEmergencyNeedsSustainedSevereDrift() {
         val guard = SpeedSyncGuard()
         guard.onLongPressStart()
-
-        // Drift 0.25s <= 0.30s -> no catch-up
-        val a0 = guard.evaluateTick(
-            SpeedMonitorSample(
-                avsyncSec = 0.25,
-                audioPtsSec = 100.0,
-                estimatedVfFps = 59.0,
-                containerFps = 30.0,
-                activeSpeed = 2.0,
-                nowMs = 1_000L,
-            )
+        fun sample(avsync: Double, pts: Double, now: Long) = SpeedMonitorSample(
+            avsyncSec = avsync,
+            audioPtsSec = pts,
+            estimatedVfFps = 59.0,
+            containerFps = 30.0,
+            activeSpeed = 2.0,
+            nowMs = now,
         )
-        assertFalse(a0.shouldCatchUpSeek)
-        assertEquals(0, a0.catchUpCount)
 
-        // Drift 0.42s > 0.30s -> triggers catch-up to audioPts (102.0)
-        val a1 = guard.evaluateTick(
-            SpeedMonitorSample(
-                avsyncSec = 0.42,
-                audioPtsSec = 102.0,
-                estimatedVfFps = 59.0,
-                containerFps = 30.0,
-                activeSpeed = 2.0,
-                nowMs = 1_500L,
-            )
-        )
-        assertTrue(a1.shouldCatchUpSeek)
-        assertEquals(102.0, a1.catchUpTargetSec, 0.001)
-        assertEquals(1, a1.catchUpCount)
+        // 0.5.6 回归：旧阈值下 0.42s/0.50s 漂移每秒 seek 一次，现在交给 mpv 丢帧，绝不 seek
+        assertFalse(guard.evaluateTick(sample(0.42, 102.0, 1_500L)).shouldCatchUpSeek)
+        assertFalse(guard.evaluateTick(sample(0.50, 103.0, 2_000L)).shouldCatchUpSeek)
+        assertFalse(guard.evaluateTick(sample(1.20, 104.0, 2_500L)).shouldCatchUpSeek)
+        assertEquals(0, guard.catchUpCount)
 
-        // 500ms later (within 1s cooldown) -> suppressed even though drift is still 0.50s
-        val a2 = guard.evaluateTick(
-            SpeedMonitorSample(
-                avsyncSec = 0.50,
-                audioPtsSec = 103.0,
-                estimatedVfFps = 59.0,
-                containerFps = 30.0,
-                activeSpeed = 2.0,
-                nowMs = 2_000L,
-            )
-        )
-        assertFalse(a2.shouldCatchUpSeek)
-        assertEquals(1, a2.catchUpCount)
+        // 单次严重漂移不算失控，可能是瞬时采样
+        assertFalse(guard.evaluateTick(sample(2.0, 110.0, 3_000L)).shouldCatchUpSeek)
+        // 自己收回来就清零
+        assertFalse(guard.evaluateTick(sample(0.4, 111.0, 3_500L)).shouldCatchUpSeek)
 
-        // 1000ms after first catch-up -> allowed again
-        val a3 = guard.evaluateTick(
-            SpeedMonitorSample(
-                avsyncSec = 0.35,
-                audioPtsSec = 104.0,
-                estimatedVfFps = 59.0,
-                containerFps = 30.0,
-                activeSpeed = 2.0,
-                nowMs = 2_500L,
-            )
-        )
-        assertTrue(a3.shouldCatchUpSeek)
-        assertEquals(104.0, a3.catchUpTargetSec, 0.001)
-        assertEquals(2, a3.catchUpCount)
+        // 连续两次 >1.5s -> 兜底 seek 一次到音频 PTS
+        assertFalse(guard.evaluateTick(sample(2.0, 120.0, 4_000L)).shouldCatchUpSeek)
+        val a = guard.evaluateTick(sample(2.2, 121.0, 4_500L))
+        assertTrue(a.shouldCatchUpSeek)
+        assertEquals(121.0, a.catchUpTargetSec, 0.001)
+        assertEquals(1, a.catchUpCount)
+
+        // 5s 冷却内即使还严重漂移也不再 seek
+        assertFalse(guard.evaluateTick(sample(2.0, 123.0, 5_000L)).shouldCatchUpSeek)
+        assertFalse(guard.evaluateTick(sample(2.0, 124.0, 5_500L)).shouldCatchUpSeek)
+        assertEquals(1, guard.catchUpCount)
     }
 
     @Test
-    fun alignsOnReleaseOnlyWhenAvsyncExceeds150Ms() {
+    fun releaseDoesNotSeekUnlessDriftExceedsOneSecond() {
         val guard = SpeedSyncGuard()
-        assertNull(guard.evaluateReleaseAlign(avsyncSec = 0.10, audioPtsSec = 200.0, fallbackPosSec = 199.9))
-        assertNull(guard.evaluateReleaseAlign(avsyncSec = -0.15, audioPtsSec = 200.0, fallbackPosSec = 200.1))
+        // 0.5.6 回归：0.28s 以前会 align seek 制造回溯感，现在只恢复速度
+        assertNull(guard.evaluateReleaseAlign(avsyncSec = 0.28, audioPtsSec = 205.5, fallbackPosSec = 205.0))
+        assertNull(guard.evaluateReleaseAlign(avsyncSec = -1.0, audioPtsSec = 200.0, fallbackPosSec = 200.1))
 
-        val alignTarget = guard.evaluateReleaseAlign(avsyncSec = 0.28, audioPtsSec = 205.5, fallbackPosSec = 205.0)
+        val alignTarget = guard.evaluateReleaseAlign(avsyncSec = 1.6, audioPtsSec = 205.5, fallbackPosSec = 205.0)
         assertNotNull(alignTarget)
         assertEquals(205.5, alignTarget!!, 0.001)
     }
