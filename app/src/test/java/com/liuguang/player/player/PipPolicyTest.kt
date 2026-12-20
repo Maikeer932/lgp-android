@@ -96,4 +96,16 @@ class PipPolicyTest {
         assertEquals(VideoAspectMode.FIT, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.FIT))
         assertEquals(VideoAspectMode.FIT, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.ORIGINAL))
     }
+
+    @Test
+    fun `computeMiniWindowAspectRatio keeps fullscreen 20_9 crop in FILL mode`() {
+        val (num, den) = PipPolicy.computeMiniWindowAspectRatio(
+            aspectMode = VideoAspectMode.FILL,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            videoAspect = 16.0 / 9.0,
+            fullscreenAspect = 2400.0 / 1080.0,
+        )
+        assertEquals(2.222, num.toDouble() / den.toDouble(), 0.005)
+    }
 }

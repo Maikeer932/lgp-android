@@ -196,6 +196,7 @@ class FloatingPlayerService : Service() {
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
             aspectMode = effectiveAspectMode,
+            fullscreenAspect = active.fullscreenAspect,
             fraction = widthFraction,
         )
         val initialSurfaceSize = VideoAspectCalculator.computeSurfaceSize(
@@ -226,6 +227,8 @@ class FloatingPlayerService : Service() {
         val cornerRadiusPx = dp(14).toFloat()
         val container = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
+            clipChildren = true
+            clipToPadding = true
             elevation = dp(8).toFloat()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 outlineProvider = object : ViewOutlineProvider() {
@@ -620,20 +623,22 @@ class FloatingPlayerService : Service() {
         videoHeight: Int,
         videoAspect: Double,
         aspectMode: VideoAspectMode,
+        fullscreenAspect: Double,
         fraction: Float,
     ): Pair<Int, Int> {
-        val targetAspect = when (aspectMode) {
-            VideoAspectMode.RATIO_16_9 -> 16.0 / 9.0
-            VideoAspectMode.RATIO_4_3 -> 4.0 / 3.0
-            VideoAspectMode.FILL -> 16.0 / 9.0
-            else -> videoAspect
-        }
+        val (num, den) = PipPolicy.computeMiniWindowAspectRatio(
+            aspectMode = aspectMode,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            videoAspect = videoAspect,
+            fullscreenAspect = fullscreenAspect,
+        )
         return PipPolicy.computeFloatingWindowSize(
             screenWidthPx = screenW,
             screenHeightPx = screenH,
             videoWidth = videoWidth,
             videoHeight = videoHeight,
-            videoAspect = targetAspect,
+            videoAspect = num.toDouble() / den.toDouble(),
             widthFraction = fraction,
         )
     }
@@ -652,6 +657,7 @@ class FloatingPlayerService : Service() {
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
             aspectMode = effectiveMode,
+            fullscreenAspect = active.fullscreenAspect,
             fraction = fraction,
         )
         currentLp.width = newW

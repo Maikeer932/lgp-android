@@ -18,6 +18,7 @@ object FloatingPlayerHolder {
         val baseSpeed: Double,
         val doubleTapSeekSec: Int,
         val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+        val fullscreenAspect: Double = 0.0,
         val onReportProgress: ((posSec: Double, isPaused: Boolean) -> Unit)? = null,
         val onReportStopped: ((posSec: Double) -> Unit)? = null,
     )

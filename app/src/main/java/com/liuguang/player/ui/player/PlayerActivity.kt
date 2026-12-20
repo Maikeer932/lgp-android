@@ -244,6 +244,7 @@ class PlayerActivity : ComponentActivity() {
     private var pipSupported = false
     private var pipReceiverRegistered = false
     private var videoSourceRect: Rect? = null
+    private var lastFullscreenAspect: Double = 0.0
     private var handedOffToFloating = false
     private val showOverlayPermissionDialogState = mutableStateOf(false)
     private lateinit var audioManager: AudioManager
@@ -625,10 +626,12 @@ class PlayerActivity : ComponentActivity() {
 
     private fun buildPipParams(): PictureInPictureParams {
         val state = if (::playerController.isInitialized) playerController.state.value else null
-        val (num, den) = PipPolicy.computeAspectRatio(
+        val (num, den) = PipPolicy.computeMiniWindowAspectRatio(
+            aspectMode = aspectModeState.value,
             videoWidth = state?.videoWidth ?: 0,
             videoHeight = state?.videoHeight ?: 0,
             videoAspect = state?.videoAspect ?: 0.0,
+            fullscreenAspect = lastFullscreenAspect,
         )
         val isPlaying = state?.isPlaying == true
         val actions = if (isRestrictedMemberNow()) {
@@ -744,6 +747,7 @@ class PlayerActivity : ComponentActivity() {
             baseSpeed = speedSession.baseSpeed,
             doubleTapSeekSec = app.sessionStore.getDoubleTapSeekSeconds(),
             aspectMode = aspectModeState.value,
+            fullscreenAspect = lastFullscreenAspect,
             onReportProgress = { posSec, isPaused ->
                 if (capturedSourceId.isNotBlank()) {
                     CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -1839,6 +1843,9 @@ class PlayerActivity : ComponentActivity() {
         ) {
             val containerWidthPx = constraints.maxWidth.coerceAtLeast(1)
             val containerHeightPx = constraints.maxHeight.coerceAtLeast(1)
+            if (!isInPipMode && containerWidthPx > containerHeightPx) {
+                lastFullscreenAspect = containerWidthPx.toDouble() / containerHeightPx.toDouble()
+            }
             val effectiveAspectMode = if (isInPipMode) {
                 PipPolicy.effectiveMiniWindowAspectMode(aspectMode)
             } else {

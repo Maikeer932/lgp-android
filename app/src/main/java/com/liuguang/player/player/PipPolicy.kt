@@ -119,6 +119,27 @@ object PipPolicy {
     fun effectiveMiniWindowAspectMode(mode: VideoAspectMode): VideoAspectMode =
         if (mode == VideoAspectMode.ORIGINAL) VideoAspectMode.FIT else mode
 
+    /**
+     * Computes target container aspect ratio for PiP / floating window so FILL mode reproduces
+     * the exact same edge crop (e.g. 20:9 screen cropping 16:9 top/bottom watermarks) as fullscreen.
+     */
+    fun computeMiniWindowAspectRatio(
+        aspectMode: VideoAspectMode,
+        videoWidth: Int,
+        videoHeight: Int,
+        videoAspect: Double,
+        fullscreenAspect: Double,
+    ): Pair<Int, Int> {
+        val effectiveMode = effectiveMiniWindowAspectMode(aspectMode)
+        val targetAspect = when (effectiveMode) {
+            VideoAspectMode.FILL -> if (fullscreenAspect.isFinite() && fullscreenAspect > 0.5) fullscreenAspect else videoAspect
+            VideoAspectMode.RATIO_16_9 -> 16.0 / 9.0
+            VideoAspectMode.RATIO_4_3 -> 4.0 / 3.0
+            else -> videoAspect
+        }
+        return computeAspectRatio(videoWidth, videoHeight, targetAspect)
+    }
+
     fun formatSpeedValue(speed: Double): String =
         if (abs(speed - speed.toInt().toDouble()) < 0.001) {
             String.format(Locale.US, "%.1fx", speed)
