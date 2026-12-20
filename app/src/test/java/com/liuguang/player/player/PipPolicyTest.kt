@@ -86,4 +86,14 @@ class PipPolicyTest {
         assertEquals(0 to 0, PipPolicy.clampFloatingPosition(-100, -50, 800, 450, 1080, 2400))
         assertEquals(280 to 1950, PipPolicy.clampFloatingPosition(900, 2300, 800, 450, 1080, 2400))
     }
+
+    @Test
+    fun `effectiveMiniWindowAspectMode preserves FILL and ratios, only ORIGINAL falls back to FIT`() {
+        assertEquals(VideoAspectMode.FILL, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.FILL))
+        assertEquals(VideoAspectMode.STRETCH, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.STRETCH))
+        assertEquals(VideoAspectMode.RATIO_16_9, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.RATIO_16_9))
+        assertEquals(VideoAspectMode.RATIO_4_3, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.RATIO_4_3))
+        assertEquals(VideoAspectMode.FIT, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.FIT))
+        assertEquals(VideoAspectMode.FIT, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.ORIGINAL))
+    }
 }

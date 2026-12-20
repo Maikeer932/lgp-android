@@ -324,6 +324,7 @@ class PlayerActivity : ComponentActivity() {
             stoppedReported = false
             val restoredSpeed = speedSession.setBaseSpeed(returningSession.baseSpeed)
             baseSpeedState.doubleValue = restoredSpeed
+            aspectModeState.value = returningSession.aspectMode
             refreshLocalEpisodeAndIntroMetadata()
             startProgressReporter()
         } else {
@@ -742,6 +743,7 @@ class PlayerActivity : ComponentActivity() {
             isTranscoding = capturedTranscoding,
             baseSpeed = speedSession.baseSpeed,
             doubleTapSeekSec = app.sessionStore.getDoubleTapSeekSeconds(),
+            aspectMode = aspectModeState.value,
             onReportProgress = { posSec, isPaused ->
                 if (capturedSourceId.isNotBlank()) {
                     CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -1837,7 +1839,11 @@ class PlayerActivity : ComponentActivity() {
         ) {
             val containerWidthPx = constraints.maxWidth.coerceAtLeast(1)
             val containerHeightPx = constraints.maxHeight.coerceAtLeast(1)
-            val effectiveAspectMode = if (isInPipMode) VideoAspectMode.FIT else aspectMode
+            val effectiveAspectMode = if (isInPipMode) {
+                PipPolicy.effectiveMiniWindowAspectMode(aspectMode)
+            } else {
+                aspectMode
+            }
             val surfaceSize = remember(
                 effectiveAspectMode,
                 containerWidthPx,
@@ -1865,11 +1871,9 @@ class PlayerActivity : ComponentActivity() {
                 contentAlignment = Alignment.Center,
             ) {
                 AndroidView(
-                    modifier = (if (isInPipMode) {
-                        Modifier.fillMaxSize()
-                    } else {
-                        Modifier.requiredSize(surfaceWidthDp, surfaceHeightDp)
-                    }).onGloballyPositioned { coords ->
+                    modifier = Modifier
+                        .requiredSize(surfaceWidthDp, surfaceHeightDp)
+                        .onGloballyPositioned { coords ->
                         if (!isInPipMode) {
                             val b = coords.boundsInWindow()
                             if (b.width > 0f && b.height > 0f) {

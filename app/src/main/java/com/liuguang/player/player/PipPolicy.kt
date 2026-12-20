@@ -112,6 +112,13 @@ object PipPolicy {
     fun isCustomFixedSpeed(baseSpeed: Double): Boolean =
         baseSpeed.isFinite() && abs(baseSpeed - 1.0) >= 0.01
 
+    /**
+     * Preserves user-chosen aspect mode (e.g. FILL / STRETCH / 16:9 / 4:3) inside PiP & floating window;
+     * only ORIGINAL (1:1 video pixels) falls back to FIT so 4K video doesn't overflow a small window.
+     */
+    fun effectiveMiniWindowAspectMode(mode: VideoAspectMode): VideoAspectMode =
+        if (mode == VideoAspectMode.ORIGINAL) VideoAspectMode.FIT else mode
+
     fun formatSpeedValue(speed: Double): String =
         if (abs(speed - speed.toInt().toDouble()) < 0.001) {
             String.format(Locale.US, "%.1fx", speed)

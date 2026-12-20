@@ -54,6 +54,7 @@ class FloatingPlayerService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var rootView: FrameLayout? = null
+    private var videoSurfaceView: SurfaceView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var controlsOverlay: FrameLayout? = null
     private var playPauseBtn: ImageView? = null
@@ -187,13 +188,23 @@ class FloatingPlayerService : Service() {
 
         val (screenW, screenH) = getScreenBounds()
         val state = active.controller.state.value
-        val (winW, winH) = PipPolicy.computeFloatingWindowSize(
-            screenWidthPx = screenW,
-            screenHeightPx = screenH,
+        val effectiveAspectMode = PipPolicy.effectiveMiniWindowAspectMode(active.aspectMode)
+        val (winW, winH) = computeContainerSizeForMode(
+            screenW = screenW,
+            screenH = screenH,
             videoWidth = state.videoWidth,
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
-            widthFraction = widthFraction,
+            aspectMode = effectiveAspectMode,
+            fraction = widthFraction,
+        )
+        val initialSurfaceSize = VideoAspectCalculator.computeSurfaceSize(
+            mode = effectiveAspectMode,
+            containerWidthPx = winW,
+            containerHeightPx = winH,
+            videoWidth = state.videoWidth,
+            videoHeight = state.videoHeight,
+            videoAspect = state.videoAspect,
         )
 
         val initX = ((screenW - winW) / 2).coerceAtLeast(dp(8))
@@ -229,16 +240,26 @@ class FloatingPlayerService : Service() {
         val surfaceView = SurfaceView(this).apply {
             keepScreenOn = true
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
+                initialSurfaceSize.widthPx,
+                initialSurfaceSize.heightPx,
+                Gravity.CENTER,
             )
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
                     active.controller.attachSurface(holder.surface)
-                    val frame = holder.surfaceFrame
-                    if (frame != null && frame.width() > 0 && frame.height() > 0) {
-                        active.controller.setSurfaceSize(frame.width(), frame.height(), holder.surface)
-                    }
+                    val curLp = layoutParams
+                    val cw = curLp?.width?.takeIf { it > 0 } ?: winW
+                    val ch = curLp?.height?.takeIf { it > 0 } ?: winH
+                    val st = active.controller.state.value
+                    val sz = VideoAspectCalculator.computeSurfaceSize(
+                        mode = PipPolicy.effectiveMiniWindowAspectMode(active.aspectMode),
+                        containerWidthPx = cw,
+                        containerHeightPx = ch,
+                        videoWidth = st.videoWidth,
+                        videoHeight = st.videoHeight,
+                        videoAspect = st.videoAspect,
+                    )
+                    active.controller.setSurfaceSize(sz.widthPx, sz.heightPx, holder.surface)
                 }
 
                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -251,6 +272,7 @@ class FloatingPlayerService : Service() {
                 }
             })
         }
+        videoSurfaceView = surfaceView
         container.addView(surfaceView)
 
         val subTv = TextView(this).apply {
@@ -591,19 +613,46 @@ class FloatingPlayerService : Service() {
         else -> "中窗"
     }
 
+    private fun computeContainerSizeForMode(
+        screenW: Int,
+        screenH: Int,
+        videoWidth: Int,
+        videoHeight: Int,
+        videoAspect: Double,
+        aspectMode: VideoAspectMode,
+        fraction: Float,
+    ): Pair<Int, Int> {
+        val targetAspect = when (aspectMode) {
+            VideoAspectMode.RATIO_16_9 -> 16.0 / 9.0
+            VideoAspectMode.RATIO_4_3 -> 4.0 / 3.0
+            VideoAspectMode.FILL -> 16.0 / 9.0
+            else -> videoAspect
+        }
+        return PipPolicy.computeFloatingWindowSize(
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            videoAspect = targetAspect,
+            widthFraction = fraction,
+        )
+    }
+
     private fun applyFloatingSize(fraction: Float) {
         val currentLp = layoutParams ?: return
         val view = rootView ?: return
         val active = session ?: return
         val (sw, sh) = getScreenBounds()
         val state = active.controller.state.value
-        val (newW, newH) = PipPolicy.computeFloatingWindowSize(
-            screenWidthPx = sw,
-            screenHeightPx = sh,
+        val effectiveMode = PipPolicy.effectiveMiniWindowAspectMode(active.aspectMode)
+        val (newW, newH) = computeContainerSizeForMode(
+            screenW = sw,
+            screenH = sh,
             videoWidth = state.videoWidth,
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
-            widthFraction = fraction,
+            aspectMode = effectiveMode,
+            fraction = fraction,
         )
         currentLp.width = newW
         currentLp.height = newH
@@ -618,6 +667,18 @@ class FloatingPlayerService : Service() {
         )
         currentLp.x = cx
         currentLp.y = cy
+        videoSurfaceView?.let { sv ->
+            val sz = VideoAspectCalculator.computeSurfaceSize(
+                mode = effectiveMode,
+                containerWidthPx = newW,
+                containerHeightPx = newH,
+                videoWidth = state.videoWidth,
+                videoHeight = state.videoHeight,
+                videoAspect = state.videoAspect,
+            )
+            sv.layoutParams = FrameLayout.LayoutParams(sz.widthPx, sz.heightPx, Gravity.CENTER)
+            active.controller.setSurfaceSize(sz.widthPx, sz.heightPx, sv.holder.surface)
+        }
         try {
             windowManager.updateViewLayout(view, currentLp)
         } catch (_: Throwable) {
@@ -715,6 +776,7 @@ class FloatingPlayerService : Service() {
     }
 
     private fun removeFloatingView() {
+        videoSurfaceView = null
         val view = rootView ?: return
         rootView = null
         try {
