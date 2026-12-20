@@ -122,6 +122,7 @@ class PlayerController(
     private var mpv: MPVLib? = null
     private var released = false
     private var surfaceAttached = false
+    private var attachedSurface: Surface? = null
     private var currentDecodeMode: DecodeMode = initialDecodeMode
     private var lastLoadedUrl: String? = null
     private var lastAuthHeader: String = ""
@@ -421,10 +422,24 @@ class PlayerController(
         synchronized(lock) {
             val instance = mpv ?: return
             if (released) return
+            if (surfaceAttached && attachedSurface === surface) return
+            if (surfaceAttached && attachedSurface !== surface) {
+                try {
+                    instance.setPropertyString("vo", "null")
+                    instance.setOptionString("force-window", "no")
+                    instance.detachSurface()
+                } catch (e: Exception) {
+                    Log.w(TAG, "detach previous surface error: ${e.javaClass.simpleName}")
+                } finally {
+                    surfaceAttached = false
+                    attachedSurface = null
+                }
+            }
             try {
                 instance.attachSurface(surface)
                 instance.setOptionString("force-window", "yes")
                 instance.setPropertyString("vo", currentDecodeMode.vo)
+                attachedSurface = surface
                 surfaceAttached = true
             } catch (e: Exception) {
                 Log.w(TAG, "attachSurface error: ${e.javaClass.simpleName}")
@@ -432,10 +447,11 @@ class PlayerController(
         }
     }
 
-    fun setSurfaceSize(width: Int, height: Int) {
+    fun setSurfaceSize(width: Int, height: Int, surface: Surface? = null) {
         synchronized(lock) {
             val instance = mpv ?: return
             if (released || !surfaceAttached) return
+            if (surface != null && attachedSurface !== surface) return
             if (width > 0 && height > 0) {
                 try {
                     instance.setPropertyString("android-surface-size", "${width}x${height}")
@@ -445,10 +461,11 @@ class PlayerController(
         }
     }
 
-    fun detachSurface() {
+    fun detachSurface(surface: Surface? = null) {
         synchronized(lock) {
             val instance = mpv ?: return
             if (released || !surfaceAttached) return
+            if (surface != null && attachedSurface !== surface) return
             try {
                 instance.setPropertyString("vo", "null")
                 instance.setOptionString("force-window", "no")
@@ -457,6 +474,7 @@ class PlayerController(
                 Log.w(TAG, "detachSurface error: ${e.javaClass.simpleName}")
             } finally {
                 surfaceAttached = false
+                attachedSurface = null
             }
         }
     }

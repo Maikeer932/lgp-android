@@ -6,6 +6,7 @@
 - 当前线上版本以旧服 `/opt/lgplayer-dist/latest.json` 为准（本文更新时：0.2.0.1 / versionCode 19 已发布；0.2.0 / 18 启动即崩已撤回，见 PROGRESS 12-09 07:40）。
 - 品牌图标：方案 C 自适应图标（深底 `#121317` + 白色粗笔 LG + 蓝紫粉流光弧，含 Android 13 `monochrome` 主题层）；启动画面同底 `#0B0B0D` + 居中图标。
 - 0.5.0 起全部按钮统一为液态玻璃按钮（参考 liquid_glass_widgets：120° 方向光边 + 触点辉光 + 1.05 拉伸回弹），见 DESIGN.md §15。
+- 0.5.11 修复 0.5.10 切入悬浮小窗后黑屏只有声音和字幕的问题（`PlayerController` 按 Surface 身份守卫解绑、移交前主动解绑旧 Surface），见 [`CHANGELOG.md`](CHANGELOG.md)。
 - 0.5.10 新增自定义大尺寸悬浮小窗（默认 82% 屏宽、支持双指捏合无级放大/缩小、右下角缩放与无缝返回全屏，未授权时可一键跳转授权或回落系统 PiP），见 [`CHANGELOG.md`](CHANGELOG.md)。
 - 0.5.9 全站设置/播放弹层统一升级为居中自适应弹窗（修复横竖屏弹出不全），倍速改为 4 列网格一屏全显，优化画中画铺满与过渡，见 [`CHANGELOG.md`](CHANGELOG.md)。
 - 0.5.8 新增播放页固定倍速（顶栏倍速胶囊 + 0.5x–3.0x 固定档位弹层）与画中画（PiP 按钮、切后台自动小窗、小窗播放/暂停/快退快进遥控），见 [`CHANGELOG.md`](CHANGELOG.md)。

@@ -216,12 +216,14 @@ class FloatingPlayerService : Service() {
         val container = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             elevation = dp(8).toFloat()
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, cornerRadiusPx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, cornerRadiusPx)
+                    }
                 }
+                clipToOutline = true
             }
-            clipToOutline = true
         }
 
         val surfaceView = SurfaceView(this).apply {
@@ -233,14 +235,19 @@ class FloatingPlayerService : Service() {
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
                     active.controller.attachSurface(holder.surface)
+                    val frame = holder.surfaceFrame
+                    if (frame != null && frame.width() > 0 && frame.height() > 0) {
+                        active.controller.setSurfaceSize(frame.width(), frame.height(), holder.surface)
+                    }
                 }
 
                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                    active.controller.setSurfaceSize(width, height)
+                    active.controller.attachSurface(holder.surface)
+                    active.controller.setSurfaceSize(width, height, holder.surface)
                 }
 
                 override fun surfaceDestroyed(holder: SurfaceHolder) {
-                    active.controller.detachSurface()
+                    active.controller.detachSurface(holder.surface)
                 }
             })
         }
@@ -675,6 +682,7 @@ class FloatingPlayerService : Service() {
         progressReportJob?.cancel()
         FloatingPlayerHolder.stageForReturn(active)
         removeFloatingView()
+        active.controller.detachSurface()
         val intent = PlayerActivity.createReturnFromFloatingIntent(
             context = this,
             itemId = active.itemId,

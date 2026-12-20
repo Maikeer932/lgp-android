@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.5.11（versionCode 75）
+
+修复 0.5.10 开启悬浮小窗后黑屏（有声音和字幕无画面）问题：
+
+- **修复双 Surface 切换竞态**：`PlayerController` 新增当前 `attachedSurface` 身份校验，旧页面销毁时的 `surfaceDestroyed` 不再误拆新悬浮窗已绑定的 `Surface`（避免 `vo` 被错误重置为 `null`）；同时在切入悬浮窗和返回全屏前先主动解绑旧 Surface，并仅在 Android 13+ 开启 `SurfaceView` 圆角 `clipToOutline` 避免旧版系统硬件合成层裁黑。
+
 ## 0.5.10（versionCode 74）
 
 升级大尺寸可缩放**自定义悬浮小窗**（彻底解决系统原生画中画窗口太小问题）：

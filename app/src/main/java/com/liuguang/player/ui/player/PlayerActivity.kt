@@ -780,6 +780,9 @@ class PlayerActivity : ComponentActivity() {
         FloatingPlayerHolder.setActive(floatingSession)
         handedOffToFloating = true
         progressReportJob?.cancel()
+        // Detach old Activity surface BEFORE starting FloatingPlayerService so old surfaceDestroyed
+        // never races with or detaches the new floating SurfaceView.
+        playerController.detachSurface()
         FloatingPlayerService.start(this)
         if (moveToBack) {
             moveTaskToBack(true)
@@ -1893,11 +1896,11 @@ class PlayerActivity : ComponentActivity() {
                                     width: Int,
                                     height: Int,
                                 ) {
-                                    controller.setSurfaceSize(width, height)
+                                    controller.setSurfaceSize(width, height, holder.surface)
                                 }
 
                                 override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                    controller.detachSurface()
+                                    controller.detachSurface(holder.surface)
                                 }
                             })
                         }
