@@ -290,11 +290,7 @@ class PlayerActivity : ComponentActivity() {
         localProxyEnabledState.value = app.sessionStore.isLocalProxyEnabled()
         showDiagnosticsState.value = app.sessionStore.isDiagnosticsEnabled()
         aspectModeState.value = VideoAspectMode.fromId(app.sessionStore.getVideoAspectModeId())
-        val dm = resources.displayMetrics
-        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
-            lastFullscreenAspect = maxOf(dm.widthPixels, dm.heightPixels).toDouble() /
-                minOf(dm.widthPixels, dm.heightPixels).toDouble()
-        }
+        lastFullscreenAspect = computeRealFullscreenAspect()
         qualityLimitState.value = app.sessionStore.getQualityLimit()
         speedFramedropDecoderState.value = app.sessionStore.isSpeedFramedropDecoderEnabled()
         speedDisplayDesyncState.value = app.sessionStore.isSpeedDisplayDesyncEnabled()
@@ -630,14 +626,44 @@ class PlayerActivity : ComponentActivity() {
         )
     }
 
+    private fun computeRealFullscreenAspect(): Double {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = windowManager.maximumWindowMetrics.bounds
+                if (b.width() > 0 && b.height() > 0) {
+                    maxOf(b.width(), b.height()).toDouble() / minOf(b.width(), b.height()).toDouble()
+                } else {
+                    0.0
+                }
+            } else {
+                val dm = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    maxOf(dm.widthPixels, dm.heightPixels).toDouble() / minOf(dm.widthPixels, dm.heightPixels).toDouble()
+                } else {
+                    0.0
+                }
+            }
+        } catch (_: Throwable) {
+            val dm = resources.displayMetrics
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                maxOf(dm.widthPixels, dm.heightPixels).toDouble() / minOf(dm.widthPixels, dm.heightPixels).toDouble()
+            } else {
+                0.0
+            }
+        }
+    }
+
     private fun buildPipParams(): PictureInPictureParams {
         val state = if (::playerController.isInitialized) playerController.state.value else null
+        val realAspect = maxOf(lastFullscreenAspect, computeRealFullscreenAspect())
         val (num, den) = PipPolicy.computeMiniWindowAspectRatio(
             aspectMode = aspectModeState.value,
             videoWidth = state?.videoWidth ?: 0,
             videoHeight = state?.videoHeight ?: 0,
             videoAspect = state?.videoAspect ?: 0.0,
-            fullscreenAspect = lastFullscreenAspect,
+            fullscreenAspect = realAspect,
         )
         val isPlaying = state?.isPlaying == true
         val actions = if (isRestrictedMemberNow()) {
@@ -753,7 +779,7 @@ class PlayerActivity : ComponentActivity() {
             baseSpeed = speedSession.baseSpeed,
             doubleTapSeekSec = app.sessionStore.getDoubleTapSeekSeconds(),
             aspectMode = aspectModeState.value,
-            fullscreenAspect = lastFullscreenAspect,
+            fullscreenAspect = maxOf(lastFullscreenAspect, computeRealFullscreenAspect()),
             onReportProgress = { posSec, isPaused ->
                 if (capturedSourceId.isNotBlank()) {
                     CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {

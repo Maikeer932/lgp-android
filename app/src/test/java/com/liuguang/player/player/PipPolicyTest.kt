@@ -88,13 +88,13 @@ class PipPolicyTest {
     }
 
     @Test
-    fun `effectiveMiniWindowAspectMode preserves FILL and ratios, only ORIGINAL falls back to FIT`() {
+    fun `effectiveMiniWindowAspectMode always forces FILL in PiP and floating window`() {
         assertEquals(VideoAspectMode.FILL, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.FILL))
-        assertEquals(VideoAspectMode.STRETCH, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.STRETCH))
-        assertEquals(VideoAspectMode.RATIO_16_9, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.RATIO_16_9))
-        assertEquals(VideoAspectMode.RATIO_4_3, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.RATIO_4_3))
-        assertEquals(VideoAspectMode.FIT, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.FIT))
-        assertEquals(VideoAspectMode.FIT, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.ORIGINAL))
+        assertEquals(VideoAspectMode.FILL, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.STRETCH))
+        assertEquals(VideoAspectMode.FILL, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.RATIO_16_9))
+        assertEquals(VideoAspectMode.FILL, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.RATIO_4_3))
+        assertEquals(VideoAspectMode.FILL, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.FIT))
+        assertEquals(VideoAspectMode.FILL, PipPolicy.effectiveMiniWindowAspectMode(VideoAspectMode.ORIGINAL))
     }
 
     @Test

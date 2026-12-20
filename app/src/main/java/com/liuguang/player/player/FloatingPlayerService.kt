@@ -175,8 +175,26 @@ class FloatingPlayerService : Service() {
     }
 
     private fun getScreenBounds(): Pair<Int, Int> {
-        val dm = resources.displayMetrics
-        return dm.widthPixels.coerceAtLeast(320) to dm.heightPixels.coerceAtLeast(320)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = windowManager.maximumWindowMetrics.bounds
+                b.width().coerceAtLeast(320) to b.height().coerceAtLeast(320)
+            } else {
+                val dm = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.getRealMetrics(dm)
+                dm.widthPixels.coerceAtLeast(320) to dm.heightPixels.coerceAtLeast(320)
+            }
+        } catch (_: Throwable) {
+            val dm = resources.displayMetrics
+            dm.widthPixels.coerceAtLeast(320) to dm.heightPixels.coerceAtLeast(320)
+        }
+    }
+
+    private fun resolveFullscreenAspect(active: FloatingPlayerHolder.FloatingSession): Double {
+        val (sw, sh) = getScreenBounds()
+        val realAspect = maxOf(sw, sh).toDouble() / minOf(sw, sh).toDouble()
+        return maxOf(active.fullscreenAspect, realAspect)
     }
 
     private fun dp(value: Int): Int =
@@ -196,7 +214,7 @@ class FloatingPlayerService : Service() {
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
             aspectMode = effectiveAspectMode,
-            fullscreenAspect = active.fullscreenAspect,
+            fullscreenAspect = resolveFullscreenAspect(active),
             fraction = widthFraction,
         )
         val initialSurfaceSize = VideoAspectCalculator.computeMiniWindowSurfaceSize(
@@ -206,7 +224,7 @@ class FloatingPlayerService : Service() {
             videoWidth = state.videoWidth,
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
-            fullscreenAspect = active.fullscreenAspect,
+            fullscreenAspect = resolveFullscreenAspect(active),
         )
         active.controller.setMiniWindowFillPanscan(effectiveAspectMode == VideoAspectMode.FILL)
 
@@ -263,7 +281,7 @@ class FloatingPlayerService : Service() {
                         videoWidth = st.videoWidth,
                         videoHeight = st.videoHeight,
                         videoAspect = st.videoAspect,
-                        fullscreenAspect = active.fullscreenAspect,
+                        fullscreenAspect = resolveFullscreenAspect(active),
                     )
                     active.controller.setSurfaceSize(sz.widthPx, sz.heightPx, holder.surface)
                 }
@@ -660,7 +678,7 @@ class FloatingPlayerService : Service() {
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
             aspectMode = effectiveMode,
-            fullscreenAspect = active.fullscreenAspect,
+            fullscreenAspect = resolveFullscreenAspect(active),
             fraction = fraction,
         )
         currentLp.width = newW
@@ -684,7 +702,7 @@ class FloatingPlayerService : Service() {
                 videoWidth = state.videoWidth,
                 videoHeight = state.videoHeight,
                 videoAspect = state.videoAspect,
-                fullscreenAspect = active.fullscreenAspect,
+                fullscreenAspect = resolveFullscreenAspect(active),
             )
             sv.layoutParams = FrameLayout.LayoutParams(sz.widthPx, sz.heightPx, Gravity.CENTER)
             active.controller.setSurfaceSize(sz.widthPx, sz.heightPx, sv.holder.surface)

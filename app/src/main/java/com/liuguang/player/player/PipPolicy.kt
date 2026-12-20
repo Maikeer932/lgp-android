@@ -113,11 +113,11 @@ object PipPolicy {
         baseSpeed.isFinite() && abs(baseSpeed - 1.0) >= 0.01
 
     /**
-     * Preserves user-chosen aspect mode (e.g. FILL / STRETCH / 16:9 / 4:3) inside PiP & floating window;
-     * only ORIGINAL (1:1 video pixels) falls back to FIT so 4K video doesn't overflow a small window.
+     * Always forces FILL (center-crop to fullscreen screen aspect) inside PiP and floating window,
+     * regardless of current fullscreen aspect mode, so edge watermarks stay hidden.
      */
     fun effectiveMiniWindowAspectMode(mode: VideoAspectMode): VideoAspectMode =
-        if (mode == VideoAspectMode.ORIGINAL) VideoAspectMode.FIT else mode
+        VideoAspectMode.FILL
 
     /**
      * Computes target container aspect ratio for PiP / floating window so FILL mode reproduces
