@@ -2,27 +2,29 @@ package com.liuguang.player.ui.components.lg
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,13 +39,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
-import com.liuguang.player.ui.theme.LgMotion
+import com.liuguang.player.R
 import com.liuguang.player.ui.theme.LgSpacing
 import com.liuguang.player.ui.theme.LgTheme
 import com.liuguang.player.ui.theme.rememberDecorativeMotionEnabled
@@ -55,10 +57,10 @@ enum class LgSheetDetent {
 }
 
 /**
- * 底部弹层（DESIGN.md §6.7 / §8 / §10）。
- * - 顶部 36x5dp 拖动条、圆角 r.l（22dp）；
- * - 支持两档高度（一半 / 全屏）与跟手下拉关闭；
- * - 拖动与出入仅改 graphicsLayer.translationY / alpha，不依赖实验性 ModalBottomSheet。
+ * 居中玻璃弹出弹窗（0.5.9 由半屏底部弹层统一升级为居中自适应弹窗，解决横竖屏设置项截断/弹出不全问题）。
+ * - 高度自适应包裹内容，上限 86% 屏高，超出由内部滚动容器完整滚动；
+ * - 宽度在竖屏自适应边距、横屏居中限宽（320–460dp）；
+ * - 保留原有参数签名以零改动兼容全部设置页与播放页调用点。
  */
 @Composable
 fun LgBottomSheet(
@@ -83,7 +85,6 @@ fun LgBottomSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
-        // 0.3.8 禁用系统 Dialog 默认窗口入场/暗幕动画，避免与 Compose 丝滑滑出动画叠影冲突造成停滞感
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         SideEffect {
             dialogWindow?.setWindowAnimations(0)
@@ -91,44 +92,22 @@ fun LgBottomSheet(
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val density = LocalDensity.current
-            val sheetHeightDp = maxHeight * 0.92f
-            val sheetHeightPx = with(density) { sheetHeightDp.toPx().coerceAtLeast(1f) }
-            val halfOffsetPx = sheetHeightPx * 0.45f
-            val fullOffsetPx = 0f
-
-            var detent by remember(initialDetent) { mutableStateOf(initialDetent) }
-            var dismissing by remember { mutableStateOf(false) }
-            val targetOffsetPx = if (detent == LgSheetDetent.Full && allowFullExpand) {
-                fullOffsetPx
+            val isLandscape = maxWidth > maxHeight
+            val dialogWidth = if (isLandscape) {
+                (maxWidth * 0.62f).coerceIn(320.dp, 460.dp)
             } else {
-                halfOffsetPx
+                (maxWidth - 36.dp).coerceAtLeast(280.dp).coerceAtMost(460.dp)
             }
+            val dialogMaxHeight = (maxHeight * 0.86f).coerceAtLeast(220.dp)
 
-            val enterSpring = remember {
-                spring<Float>(
-                    dampingRatio = 0.92f,
-                    stiffness = 900f,
-                    visibilityThreshold = 1f,
-                )
-            }
-            val exitTween = remember {
-                tween<Float>(
-                    durationMillis = 175,
-                    easing = FastOutSlowInEasing,
-                )
-            }
-
-            val offsetY = remember { Animatable(if (motionEnabled) sheetHeightPx else targetOffsetPx) }
-            val scrimAlpha = remember { Animatable(if (motionEnabled) 0f else 1f) }
+            var dismissing by remember { mutableStateOf(false) }
+            val progress = remember { Animatable(if (motionEnabled) 0f else 1f) }
 
             LaunchedEffect(Unit) {
                 if (motionEnabled) {
-                    launch { scrimAlpha.animateTo(1f, tween(160, easing = FastOutSlowInEasing)) }
-                    offsetY.animateTo(targetOffsetPx, enterSpring)
+                    progress.animateTo(1f, tween(durationMillis = 150, easing = FastOutSlowInEasing))
                 } else {
-                    scrimAlpha.snapTo(1f)
-                    offsetY.snapTo(targetOffsetPx)
+                    progress.snapTo(1f)
                 }
             }
 
@@ -137,8 +116,7 @@ fun LgBottomSheet(
                 dismissing = true
                 scope.launch {
                     if (motionEnabled) {
-                        launch { scrimAlpha.animateTo(0f, tween(140, easing = FastOutSlowInEasing)) }
-                        offsetY.animateTo(sheetHeightPx, exitTween)
+                        progress.animateTo(0f, tween(durationMillis = 120, easing = FastOutSlowInEasing))
                     }
                     onDismiss()
                 }
@@ -148,7 +126,7 @@ fun LgBottomSheet(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = scrimAlpha.value }
+                    .graphicsLayer { alpha = progress.value }
                     .background(colors.modalScrim)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -157,75 +135,61 @@ fun LgBottomSheet(
                     ),
             )
 
-            // 弹层主体（0.3.8 使用轻量哑光深玻璃底，避免 32dp 实时高斯模糊在滑动期间掉帧停滞）
-            val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+            // 居中深玻璃弹窗卡片
+            val dialogShape = RoundedCornerShape(24.dp)
+            val cardScale = 0.94f + 0.06f * progress.value
             Column(
                 modifier = modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(sheetHeightDp)
+                    .align(Alignment.Center)
+                    .width(dialogWidth)
+                    .wrapContentHeight()
+                    .heightIn(max = dialogMaxHeight)
                     .graphicsLayer {
-                        translationY = offsetY.value.coerceAtLeast(0f)
+                        alpha = progress.value
+                        scaleX = cardScale
+                        scaleY = cardScale
                     }
-                    .clip(sheetShape)
+                    .clip(dialogShape)
                     .background(Color(0xF51A1C22))
-                    .border(1.dp, Color.White.copy(alpha = 0.12f), sheetShape)
-                    .draggable(
-                        orientation = Orientation.Vertical,
-                        state = rememberDraggableState { delta ->
-                            scope.launch {
-                                val next = (offsetY.value + delta).coerceIn(fullOffsetPx, sheetHeightPx)
-                                offsetY.snapTo(next)
-                            }
-                        },
-                        onDragStopped = { velocity ->
-                            scope.launch {
-                                val current = offsetY.value
-                                val dismissThreshold = halfOffsetPx + (sheetHeightPx - halfOffsetPx) * 0.30f
-                                when {
-                                    velocity > 900f || current > dismissThreshold -> {
-                                        dismissWithAnimation()
-                                    }
-                                    allowFullExpand && (velocity < -800f || current < halfOffsetPx * 0.55f) -> {
-                                        detent = LgSheetDetent.Full
-                                        offsetY.animateTo(fullOffsetPx, enterSpring)
-                                    }
-                                    else -> {
-                                        detent = LgSheetDetent.Half
-                                        offsetY.animateTo(halfOffsetPx, enterSpring)
-                                    }
-                                }
-                            }
-                        },
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), dialogShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
                     )
-                    .navigationBarsPadding(),
+                    .padding(top = LgSpacing.s16, bottom = LgSpacing.s12),
             ) {
-                // 顶部拖动条
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = LgSpacing.s8, bottom = LgSpacing.s12),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = LgSpacing.sheetHandleWidth, height = LgSpacing.sheetHandleHeight)
-                            .clip(LgTheme.shapes.full)
-                            .background(colors.fill),
-                    )
-                }
-
                 if (!title.isNullOrBlank()) {
-                    Text(
-                        text = title,
-                        style = LgTheme.type.title3,
-                        color = colors.label,
-                        modifier = Modifier.padding(
-                            horizontal = LgSpacing.pageHorizontal,
-                            vertical = LgSpacing.s4,
-                        ),
-                    )
-                    Spacer(modifier = Modifier.height(LgSpacing.s8))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = LgSpacing.pageHorizontal, end = LgSpacing.s12),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = title,
+                            style = LgTheme.type.title3,
+                            color = colors.label,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.10f))
+                                .clickable(onClick = ::dismissWithAnimation),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_close),
+                                contentDescription = "关闭",
+                                tint = colors.label2,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(LgSpacing.s12))
                 }
 
                 content()
@@ -240,23 +204,10 @@ internal fun LgBottomSheetPreview() {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(LgTheme.shapes.sheetTop)
+                .clip(RoundedCornerShape(24.dp))
                 .background(LgTheme.colors.bgElevated)
                 .padding(LgSpacing.pageHorizontal),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = LgSpacing.s8),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = LgSpacing.sheetHandleWidth, height = LgSpacing.sheetHandleHeight)
-                        .clip(LgTheme.shapes.full)
-                        .background(LgTheme.colors.fill),
-                )
-            }
             Text(text = "字幕与音轨", style = LgTheme.type.title3, color = LgTheme.colors.label)
             Spacer(modifier = Modifier.height(LgSpacing.s12))
             Text(text = "简体中文（内置）", style = LgTheme.type.body, color = LgTheme.colors.label2)

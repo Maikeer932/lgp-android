@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.graphics.drawable.Icon as AndroidIcon
 import android.media.AudioManager
 import android.net.ConnectivityManager
@@ -37,6 +38,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -44,6 +46,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -87,6 +90,8 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -235,6 +240,7 @@ class PlayerActivity : ComponentActivity() {
     private val isInPipModeState = mutableStateOf(false)
     private var pipSupported = false
     private var pipReceiverRegistered = false
+    private var videoSourceRect: Rect? = null
     private lateinit var audioManager: AudioManager
 
     private val pipActionReceiver = object : BroadcastReceiver() {
@@ -620,6 +626,9 @@ class PlayerActivity : ComponentActivity() {
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(num, den))
             .setActions(actions)
+        videoSourceRect?.takeIf { it.width() > 0 && it.height() > 0 }?.let { rect ->
+            builder.setSourceRectHint(rect)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val canAuto = PipPolicy.shouldAutoEnterPip(
                 isPlaying = isPlaying,
@@ -629,6 +638,9 @@ class PlayerActivity : ComponentActivity() {
             )
             builder.setAutoEnterEnabled(canAuto)
             builder.setSeamlessResizeEnabled(true)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            builder.setExpandedAspectRatio(Rational(num, den))
         }
         return builder.build()
     }
@@ -1726,7 +1738,23 @@ class PlayerActivity : ComponentActivity() {
                 contentAlignment = Alignment.Center,
             ) {
                 AndroidView(
-                    modifier = Modifier.requiredSize(surfaceWidthDp, surfaceHeightDp),
+                    modifier = (if (isInPipMode) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier.requiredSize(surfaceWidthDp, surfaceHeightDp)
+                    }).onGloballyPositioned { coords ->
+                        if (!isInPipMode) {
+                            val b = coords.boundsInWindow()
+                            if (b.width > 0f && b.height > 0f) {
+                                videoSourceRect = Rect(
+                                    b.left.roundToInt(),
+                                    b.top.roundToInt(),
+                                    b.right.roundToInt(),
+                                    b.bottom.roundToInt(),
+                                )
+                            }
+                        }
+                    },
                     factory = { ctx ->
                         SurfaceView(ctx).apply {
                             keepScreenOn = true
@@ -2958,30 +2986,57 @@ class PlayerActivity : ComponentActivity() {
         onSelect: (Double) -> Unit,
         onDismiss: () -> Unit,
     ) {
+        val colors = LgTheme.colors
         val speeds = remember { PlaybackSpeedSession.PRESET_SPEEDS }
+        val rows = remember(speeds) { speeds.chunked(4) }
         LgBottomSheet(
             visible = true,
             onDismiss = onDismiss,
             title = "播放倍速",
             initialDetent = LgSheetDetent.Half,
         ) {
-            LazyColumn(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = LgSpacing.pageHorizontal),
+                    .padding(horizontal = LgSpacing.pageHorizontal, vertical = LgSpacing.s4),
                 verticalArrangement = Arrangement.spacedBy(LgSpacing.s8),
             ) {
-                items(speeds, key = { "speed_$it" }) { speed ->
-                    val label = if (kotlin.math.abs(speed - 1.0) < 0.01) {
-                        "1.0x（正常）"
-                    } else {
-                        PipPolicy.formatSpeedValue(speed)
+                rows.forEach { rowSpeeds ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(LgSpacing.s8),
+                    ) {
+                        rowSpeeds.forEach { speed ->
+                            val selected = kotlin.math.abs(speed - currentSpeed) < 0.01
+                            val label = PipPolicy.formatSpeedValue(speed)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .clip(LgTheme.shapes.s)
+                                    .background(if (selected) colors.tintSoft else colors.bgElevated2)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (selected) colors.tint else Color.White.copy(alpha = 0.08f),
+                                        shape = LgTheme.shapes.s,
+                                    )
+                                    .clickable { onSelect(speed) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = LgTheme.type.subhead.copy(
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    ).tabularNums(),
+                                    color = if (selected) colors.tint else colors.label,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        repeat(4 - rowSpeeds.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
                     }
-                    TrackRow(
-                        label = label,
-                        selected = kotlin.math.abs(speed - currentSpeed) < 0.01,
-                        onClick = { onSelect(speed) },
-                    )
                 }
             }
         }
@@ -3015,6 +3070,7 @@ class PlayerActivity : ComponentActivity() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = LgSpacing.pageHorizontal),
+                    contentPadding = PaddingValues(bottom = LgSpacing.s8),
                     verticalArrangement = Arrangement.spacedBy(LgSpacing.s8),
                 ) {
                     if (includeOffOption) {

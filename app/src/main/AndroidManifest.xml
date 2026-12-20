@@ -39,7 +39,11 @@
             android:supportsPictureInPicture="true"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode"
-            android:theme="@style/Theme.LiuguangPlayer.Fullscreen" />
+            android:theme="@style/Theme.LiuguangPlayer.Fullscreen">
+            <layout
+                android:defaultWidth="320dp"
+                android:defaultHeight="180dp" />
+        </activity>
 
         <provider
             android:name="androidx.core.content.FileProvider"
