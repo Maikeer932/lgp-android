@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.drawable.Icon as AndroidIcon
@@ -2495,6 +2496,13 @@ class PlayerActivity : ComponentActivity() {
                         },
                         onOpenSubtitles = { showSubDialog = true },
                         onOpenAudio = { showAudioDialog = true },
+                        onRotate = {
+                            requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                            } else {
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            }
+                        },
                         onCycleAspect = {
                             val nextMode = aspectMode.next()
                             onSelectAspectMode(nextMode)

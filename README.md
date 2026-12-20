@@ -6,6 +6,7 @@
 - 当前线上版本以旧服 `/opt/lgplayer-dist/latest.json` 为准（本文更新时：0.2.0.1 / versionCode 19 已发布；0.2.0 / 18 启动即崩已撤回，见 PROGRESS 12-09 07:40）。
 - 品牌图标：方案 C 自适应图标（深底 `#121317` + 白色粗笔 LG + 蓝紫粉流光弧，含 Android 13 `monochrome` 主题层）；启动画面同底 `#0B0B0D` + 居中图标。
 - 0.5.0 起全部按钮统一为液态玻璃按钮（参考 liquid_glass_widgets：120° 方向光边 + 触点辉光 + 1.05 拉伸回弹），见 DESIGN.md §15。
+- 0.5.17 全屏播放默认横屏，点击右下角旋转按钮可切换横竖屏。窄屏下将片名与工具、播放控制与进度条分别分行显示。
 - 0.5.14 全面更换全新极简白底黑标品牌图标（桌面自适应图标、单色主题层、启动画面、欢迎页、登录页与设置页全部同步替换），见 [`CHANGELOG.md`](CHANGELOG.md)。
 - 0.5.13 修复“填满屏幕”切悬浮小窗/PiP 后上下裁切失效露出角标的问题（小窗外框同步全屏屏幕宽高比复刻相同裁切），见 [`CHANGELOG.md`](CHANGELOG.md)。
 - 0.5.12 优化画中画/悬浮小窗保持用户所选画面比例（如“填满屏幕”不再退回原始尺寸，双指缩放时同步更新 Surface 比例），见 [`CHANGELOG.md`](CHANGELOG.md)。
@@ -20,7 +21,7 @@
 
 ## 技术栈
 
-- Kotlin 2.2.10 + Jetpack Compose（竖屏浏览 + 横屏全屏播放）；AGP 9.5.3 内置 Kotlin + Gradle 9.9.3；`minSdk 26` / `targetSdk 34` / `compileSdk 37`；只打 `arm64-v8a`，R8 + 资源压缩（约 28–29MB）。
+- Kotlin 2.2.10 + Jetpack Compose（竖屏浏览 + 横竖屏全屏播放）；AGP 9.5.3 内置 Kotlin + Gradle 9.9.3；`minSdk 26` / `targetSdk 34` / `compileSdk 37`；只打 `arm64-v8a`，R8 + 资源压缩（约 28–29MB）。
 - 播放内核 `dev.jdtech.mpv:libmpv:1.1.0`（`tls-verify=yes`，内置 Mozilla `cacert.pem`）。
 - OkHttp 4.12 + kotlinx.serialization + Coil 2.7（图片磁盘缓存 100MB）。
 - `io.github.kyant0:backdrop:1.0.6`（Apache-2.0，液态玻璃 2.0：API 33+ `vibrancy + blur + lens` 折射，API 31–32 `blur`，API ≤ 30 高不透明度保底 + 全版本方向光描边；分组列表与播放页禁用，单屏实时元素 ≤ 8）。

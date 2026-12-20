@@ -1,6 +1,12 @@
 package com.liuguang.player.ui.player
 
+import android.content.res.Configuration
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -170,7 +176,50 @@ fun PlayerGlassSeekTray(
     onSeekBack: () -> Unit = {},
     onTogglePlayPause: () -> Unit = {},
     onSeekForward: () -> Unit = {},
+    onRotate: () -> Unit,
 ) {
+    val config = LocalConfiguration.current
+    val compact = config.screenWidthDp < 540
+    val rotate: @Composable () -> Unit = {
+        PlayerGlassCircleButton(
+            iconRes = R.drawable.ic_lg_rotate,
+            contentDescription = if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) "切换竖屏" else "切换横屏",
+            onClick = onRotate,
+        )
+    }
+    val transport: @Composable () -> Unit = {
+        if (showTransportControls) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PlayerGlassCircleButton(
+                    iconRes = R.drawable.ic_replay_10,
+                    contentDescription = "后退",
+                    onClick = onSeekBack,
+                    size = 34.dp,
+                    iconSize = 18.dp,
+                    iconTint = transportTint,
+                )
+                PlayerGlassCircleButton(
+                    iconRes = if (isPlaying) R.drawable.ic_pause else R.drawable.ic_lg_play_filled,
+                    contentDescription = if (isPlaying) "暂停" else "播放",
+                    onClick = onTogglePlayPause,
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                    iconTint = transportTint,
+                )
+                PlayerGlassCircleButton(
+                    iconRes = R.drawable.ic_forward_10,
+                    contentDescription = "前进",
+                    onClick = onSeekForward,
+                    size = 34.dp,
+                    iconSize = 18.dp,
+                    iconTint = transportTint,
+                )
+            }
+        }
+    }
     val safeDuration = durationSec.coerceAtLeast(0f)
     val clampedPos = if (safeDuration > 0f) positionSec.coerceIn(0f, safeDuration) else 0f
     val playedFraction = if (safeDuration > 0f) (clampedPos / safeDuration).coerceIn(0f, 1f) else 0f
@@ -189,6 +238,12 @@ fun PlayerGlassSeekTray(
             .padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        if (compact) {
+            Box(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                Box(Modifier.align(Alignment.Center)) { transport() }
+                Box(Modifier.align(Alignment.CenterEnd)) { rotate() }
+            }
+        }
         // 拖动时上方显示时间气泡
         if (isSeeking && safeDuration > 0f) {
             Box(
@@ -217,38 +272,7 @@ fun PlayerGlassSeekTray(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 0.3.1 后退 / 播放暂停 / 前进三按钮置于进度条左侧，画面中央无遮挡
-            if (showTransportControls) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    PlayerGlassCircleButton(
-                        iconRes = R.drawable.ic_replay_10,
-                        contentDescription = "后退",
-                        onClick = onSeekBack,
-                        size = 34.dp,
-                        iconSize = 18.dp,
-                        iconTint = transportTint,
-                    )
-                    PlayerGlassCircleButton(
-                        iconRes = if (isPlaying) R.drawable.ic_pause else R.drawable.ic_lg_play_filled,
-                        contentDescription = if (isPlaying) "暂停" else "播放",
-                        onClick = onTogglePlayPause,
-                        size = 38.dp,
-                        iconSize = 20.dp,
-                        iconTint = transportTint,
-                    )
-                    PlayerGlassCircleButton(
-                        iconRes = R.drawable.ic_forward_10,
-                        contentDescription = "前进",
-                        onClick = onSeekForward,
-                        size = 34.dp,
-                        iconSize = 18.dp,
-                        iconTint = transportTint,
-                    )
-                }
-            }
+            if (!compact) transport()
             Text(
                 text = TimeTicks.formatSeconds(clampedPos.toLong()),
                 color = Color.White,
@@ -329,6 +353,7 @@ fun PlayerGlassSeekTray(
                 color = Color.White.copy(alpha = 0.85f),
                 style = LgTheme.type.footnote.tabularNums(),
             )
+            if (!compact) rotate()
         }
     }
 }
@@ -355,6 +380,7 @@ fun PlayerGlassControlsOverlay(
     onOpenSpeed: () -> Unit = {},
     onOpenSubtitles: () -> Unit = {},
     onOpenAudio: () -> Unit = {},
+    onRotate: () -> Unit = {},
     onCycleAspect: () -> Unit = {},
     onEnterPip: () -> Unit = {},
     onLock: () -> Unit = {},
@@ -370,17 +396,11 @@ fun PlayerGlassControlsOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.playerScrim),
+            .background(colors.playerScrim)
+            .displayCutoutPadding(),
     ) {
-        // 顶栏：返回玻璃圆钮 + 片名 + 右上 44dp 玻璃圆钮（字幕 / 音轨 / 画面比例）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopCenter)
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        val compact = LocalConfiguration.current.screenWidthDp < 540
+        val titleBar: @Composable RowScope.() -> Unit = {
             PlayerGlassCircleButton(
                 iconRes = R.drawable.ic_lg_back,
                 contentDescription = "返回",
@@ -396,6 +416,8 @@ fun PlayerGlassControlsOverlay(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+        }
+        val tools: @Composable () -> Unit = {
             if (showEpisodesButton) {
                 PlayerGlassPillButton(text = "选集", onClick = onOpenEpisodes)
             }
@@ -436,6 +458,29 @@ fun PlayerGlassControlsOverlay(
             }
         }
 
+        Column(
+            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                .padding(horizontal = if (compact) 12.dp else 20.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                titleBar()
+                if (!compact) tools()
+            }
+            if (compact) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) { tools() }
+            }
+        }
+
         // 左侧锁屏玻璃圆钮
         PlayerGlassCircleButton(
             iconRes = R.drawable.ic_lock_open,
@@ -473,6 +518,7 @@ fun PlayerGlassControlsOverlay(
             onSeekBack = onSeekBack10,
             onTogglePlayPause = onTogglePlayPause,
             onSeekForward = onSeekForward10,
+            onRotate = onRotate,
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }

@@ -23,6 +23,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -751,7 +753,11 @@ class GlassRedesignScreenshotTest {
     }
 
     @Test
-    fun capture18PlayerControls() = captureScreen("18_player_controls", enableBackdropOnApi31Plus = false) {
+    fun capture18PlayerControls() = captureScreen(
+        "18_player_controls",
+        enableBackdropOnApi31Plus = false,
+        afterRender = { composeRule.onNodeWithContentDescription("切换横屏").assertIsDisplayed() },
+    ) {
         Box(modifier = Modifier.fillMaxSize().background(LgColors.toneNavy)) {
             PlayerGlassControlsOverlay(
                 title = "海边来信",

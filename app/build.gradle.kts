@@ -15,8 +15,8 @@ android {
         applicationId = "com.liuguang.player"
         minSdk = 26
         targetSdk = 34
-        versionCode = 80
-        versionName = "0.5.16"
+        versionCode = 81
+        versionName = "0.5.17"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
