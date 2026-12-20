@@ -13,6 +13,69 @@ object PipPolicy {
     const val MAX_ASPECT_RATIO = 2.38
     const val DEFAULT_ASPECT_NUM = 16
     const val DEFAULT_ASPECT_DEN = 9
+    const val MIN_FLOATING_WIDTH_FRACTION = 0.42f
+    const val DEFAULT_FLOATING_WIDTH_FRACTION = 0.82f
+    const val MAX_FLOATING_WIDTH_FRACTION = 0.98f
+    val FLOATING_WIDTH_PRESETS = listOf(0.65f, 0.82f, 0.96f)
+
+    /**
+     * Computes floating overlay window pixel size from screen bounds and video aspect ratio.
+     * Defaults to 82% of screen short edge (much larger than system PiP) while preventing overflow.
+     */
+    fun computeFloatingWindowSize(
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        videoWidth: Int,
+        videoHeight: Int,
+        videoAspect: Double,
+        widthFraction: Float = DEFAULT_FLOATING_WIDTH_FRACTION,
+    ): Pair<Int, Int> {
+        val safeScreenW = screenWidthPx.coerceAtLeast(320)
+        val safeScreenH = screenHeightPx.coerceAtLeast(320)
+        val shortEdge = minOf(safeScreenW, safeScreenH)
+        val frac = widthFraction.coerceIn(MIN_FLOATING_WIDTH_FRACTION, MAX_FLOATING_WIDTH_FRACTION)
+        val (num, den) = computeAspectRatio(videoWidth, videoHeight, videoAspect)
+        val ratio = (num.toDouble() / den.toDouble()).coerceIn(MIN_ASPECT_RATIO, MAX_ASPECT_RATIO)
+
+        var width = (shortEdge * frac).roundToInt()
+        var height = (width / ratio).roundToInt()
+
+        val maxW = (safeScreenW * MAX_FLOATING_WIDTH_FRACTION).roundToInt()
+        val maxH = (safeScreenH * 0.78f).roundToInt()
+        if (width > maxW) {
+            width = maxW
+            height = (width / ratio).roundToInt()
+        }
+        if (height > maxH) {
+            height = maxH
+            width = (height * ratio).roundToInt()
+        }
+        val minW = (shortEdge * MIN_FLOATING_WIDTH_FRACTION).roundToInt()
+        if (width < minW && (minW / ratio).roundToInt() <= maxH) {
+            width = minW
+            height = (width / ratio).roundToInt()
+        }
+        return width.coerceAtLeast(160) to height.coerceAtLeast(90)
+    }
+
+    fun nextFloatingWidthFraction(currentFraction: Float): Float {
+        val next = FLOATING_WIDTH_PRESETS.firstOrNull { it > currentFraction + 0.04f }
+        return next ?: FLOATING_WIDTH_PRESETS.first()
+    }
+
+    fun clampFloatingPosition(
+        x: Int,
+        y: Int,
+        windowWidth: Int,
+        windowHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        marginPx: Int = 0,
+    ): Pair<Int, Int> {
+        val maxX = (screenWidth - windowWidth - marginPx).coerceAtLeast(marginPx)
+        val maxY = (screenHeight - windowHeight - marginPx).coerceAtLeast(marginPx)
+        return x.coerceIn(marginPx, maxX) to y.coerceIn(marginPx, maxY)
+    }
 
     /**
      * Computes a safe (numerator, denominator) pair for Android's `Rational` in `PictureInPictureParams`.

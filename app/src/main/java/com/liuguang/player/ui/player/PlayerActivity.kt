@@ -14,6 +14,7 @@ import android.graphics.drawable.Icon as AndroidIcon
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -131,6 +132,8 @@ import com.liuguang.player.player.DecodeFallbackPolicy
 import com.liuguang.player.player.LocalStreamProxy
 import com.liuguang.player.player.DecodeMode
 import com.liuguang.player.player.FallbackDecision
+import com.liuguang.player.player.FloatingPlayerHolder
+import com.liuguang.player.player.FloatingPlayerService
 import com.liuguang.player.player.GestureDirection
 import com.liuguang.player.player.Http403RetryPolicy
 import com.liuguang.player.player.IntroRange
@@ -241,6 +244,8 @@ class PlayerActivity : ComponentActivity() {
     private var pipSupported = false
     private var pipReceiverRegistered = false
     private var videoSourceRect: Rect? = null
+    private var handedOffToFloating = false
+    private val showOverlayPermissionDialogState = mutableStateOf(false)
     private lateinit var audioManager: AudioManager
 
     private val pipActionReceiver = object : BroadcastReceiver() {
@@ -305,28 +310,46 @@ class PlayerActivity : ComponentActivity() {
             return
         }
 
-        val initialMode = DecodeMode.fromId(app.sessionStore.getDecodeModeId())
-        val warm = app.playbackPrewarmer.takeWarmController(itemId, initialMode)
-        playerController = warm ?: PlayerController(this, initialDecodeMode = initialMode)
-        val maxCacheEnabled = app.sessionStore.isPlayerMaxCacheEnabled()
-        val maxCacheMb = if (isWifiOrEthernetNetwork()) {
-            app.sessionStore.getPlayerMaxCacheWifiMb()
-        } else {
-            app.sessionStore.getPlayerMaxCacheMobileMb()
+        val returningSession = FloatingPlayerHolder.takeReturning(itemId)
+        if (returningSession == null && FloatingPlayerHolder.hasActive()) {
+            FloatingPlayerService.stop(this)
         }
-        playerController.applyPlaybackCachePolicy(enabled = maxCacheEnabled, maxCacheMb = maxCacheMb)
-        playerController.setSpeed(1.0)
-        playerController.beginStartupTiming(
-            itemId = itemId,
-            tapElapsedMs = tapElapsedMs,
-            warmMpv = warm != null,
-        )
 
-        initWatchPartyIfNeeded()
+        if (returningSession != null) {
+            playerController = returningSession.controller
+            currentMediaSourceId = returningSession.mediaSourceId
+            currentPlaySessionId = returningSession.playSessionId
+            isTranscodingState.value = returningSession.isTranscoding
+            playingReportedForCurrentStart = true
+            stoppedReported = false
+            val restoredSpeed = speedSession.setBaseSpeed(returningSession.baseSpeed)
+            baseSpeedState.doubleValue = restoredSpeed
+            refreshLocalEpisodeAndIntroMetadata()
+            startProgressReporter()
+        } else {
+            val initialMode = DecodeMode.fromId(app.sessionStore.getDecodeModeId())
+            val warm = app.playbackPrewarmer.takeWarmController(itemId, initialMode)
+            playerController = warm ?: PlayerController(this, initialDecodeMode = initialMode)
+            val maxCacheEnabled = app.sessionStore.isPlayerMaxCacheEnabled()
+            val maxCacheMb = if (isWifiOrEthernetNetwork()) {
+                app.sessionStore.getPlayerMaxCacheWifiMb()
+            } else {
+                app.sessionStore.getPlayerMaxCacheMobileMb()
+            }
+            playerController.applyPlaybackCachePolicy(enabled = maxCacheEnabled, maxCacheMb = maxCacheMb)
+            playerController.setSpeed(1.0)
+            playerController.beginStartupTiming(
+                itemId = itemId,
+                tapElapsedMs = tapElapsedMs,
+                warmMpv = warm != null,
+            )
 
-        // 0.2.7 提前在 setContent 之前启动拉流，与 Compose 首帧渲染并行减少起播延迟
-        lifecycleScope.launch {
-            startPlayback()
+            initWatchPartyIfNeeded()
+
+            // 0.2.7 提前在 setContent 之前启动拉流，与 Compose 首帧渲染并行减少起播延迟
+            lifecycleScope.launch {
+                startPlayback()
+            }
         }
 
         setContent {
@@ -449,7 +472,7 @@ class PlayerActivity : ComponentActivity() {
                         }
                     },
                     onClearFallbackBanner = { fallbackBannerState.value = null },
-                    onEnterPip = { enterPipModeIfSupported() },
+                    onEnterPip = { launchFloatingWindowOrPrompt() },
                     onUpdatePipParams = { updatePipParams() },
                     onRetry = {
                         loadErrorState.value = null
@@ -475,10 +498,17 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (handedOffToFloating) return
         val state = if (::playerController.isInitialized) playerController.state.value else null
+        val isPlayingNow = state?.isPlaying == true
+        val hasErrorNow = loadErrorState.value != null || state?.errorMessage != null
+        if (isPlayingNow && !hasErrorNow && !isFinishing && !watchPartyActiveState.value && Settings.canDrawOverlays(this)) {
+            handoffToFloatingWindow(moveToBack = false)
+            return
+        }
         val shouldAuto = PipPolicy.shouldAutoEnterPip(
-            isPlaying = state?.isPlaying == true,
-            hasError = loadErrorState.value != null || state?.errorMessage != null,
+            isPlaying = isPlayingNow,
+            hasError = hasErrorNow,
             isFinishing = isFinishing,
             pipSupported = pipSupported,
         )
@@ -507,6 +537,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        if (handedOffToFloating) return
         if (::playerController.isInitialized && PipPolicy.shouldPauseOnActivityPause(isInPictureInPictureMode)) {
             playerController.pause()
             reportProgressOnPause()
@@ -515,6 +546,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (handedOffToFloating) return
         if (::playerController.isInitialized && PipPolicy.shouldPauseOnActivityStop(isInPictureInPictureMode, isFinishing)) {
             playerController.pause()
             reportProgressOnPause()
@@ -541,13 +573,15 @@ class PlayerActivity : ComponentActivity() {
         progressReportJob?.cancel()
         subtitleDownloadJob?.cancel()
         transcodeSeekJob?.cancel()
-        reportStoppedOnce()
-        watchRoomClient?.leaveAndClose()
-        watchRoomClient = null
-        if (::playerController.isInitialized) {
-            playerController.release()
+        if (!handedOffToFloating) {
+            reportStoppedOnce()
+            watchRoomClient?.leaveAndClose()
+            watchRoomClient = null
+            if (::playerController.isInitialized) {
+                playerController.release()
+            }
+            PlayerController.clearDiskCache(this)
         }
-        PlayerController.clearDiskCache(this)
         super.onDestroy()
     }
 
@@ -630,7 +664,8 @@ class PlayerActivity : ComponentActivity() {
             builder.setSourceRectHint(rect)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val canAuto = PipPolicy.shouldAutoEnterPip(
+            val preferOverlay = !watchPartyActiveState.value && Settings.canDrawOverlays(this)
+            val canAuto = !preferOverlay && PipPolicy.shouldAutoEnterPip(
                 isPlaying = isPlaying,
                 hasError = loadErrorState.value != null || state?.errorMessage != null,
                 isFinishing = isFinishing,
@@ -661,6 +696,95 @@ class PlayerActivity : ComponentActivity() {
         } catch (e: Throwable) {
             Log.w(TAG, "enterPictureInPictureMode failed", e)
         }
+    }
+
+    private fun launchFloatingWindowOrPrompt() {
+        if (!::playerController.isInitialized || isFinishing || isDestroyed) return
+        if (watchPartyActiveState.value) {
+            enterPipModeIfSupported()
+            return
+        }
+        if (Settings.canDrawOverlays(this)) {
+            handoffToFloatingWindow(moveToBack = true)
+        } else {
+            showOverlayPermissionDialogState.value = true
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        showOverlayPermissionDialogState.value = false
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName"),
+            )
+            startActivity(intent)
+        } catch (e: Throwable) {
+            Log.w(TAG, "openOverlayPermissionSettings failed", e)
+            enterPipModeIfSupported()
+        }
+    }
+
+    private fun handoffToFloatingWindow(moveToBack: Boolean) {
+        if (handedOffToFloating || !::playerController.isInitialized || isFinishing || isDestroyed) return
+        val capturedItemId = itemId
+        val capturedSourceId = currentMediaSourceId
+        val capturedSessionId = currentPlaySessionId
+        val capturedTranscoding = isTranscodingState.value
+        val capturedApp = app
+        val floatingSession = FloatingPlayerHolder.FloatingSession(
+            controller = playerController,
+            itemId = capturedItemId,
+            seriesId = intentSeriesId,
+            title = itemTitleState.value,
+            mediaSourceId = capturedSourceId,
+            playSessionId = capturedSessionId,
+            isTranscoding = capturedTranscoding,
+            baseSpeed = speedSession.baseSpeed,
+            doubleTapSeekSec = app.sessionStore.getDoubleTapSeekSeconds(),
+            onReportProgress = { posSec, isPaused ->
+                if (capturedSourceId.isNotBlank()) {
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                        capturedApp.apiClient.reportPlayingProgress(
+                            PlaybackReportRequest(
+                                itemId = capturedItemId,
+                                mediaSourceId = capturedSourceId,
+                                playSessionId = capturedSessionId,
+                                positionTicks = TimeTicks.secondsToTicks(posSec),
+                                isPaused = isPaused,
+                            ),
+                        )
+                    }
+                }
+            },
+            onReportStopped = { posSec ->
+                capturedApp.pendingResumeRefreshAfterPlayback.set(true)
+                if (capturedSourceId.isNotBlank()) {
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                        capturedApp.apiClient.reportPlayingStopped(
+                            PlaybackReportRequest(
+                                itemId = capturedItemId,
+                                mediaSourceId = capturedSourceId,
+                                playSessionId = capturedSessionId,
+                                positionTicks = TimeTicks.secondsToTicks(posSec),
+                                isPaused = true,
+                            ),
+                        )
+                        if (capturedTranscoding && capturedSessionId.isNotBlank()) {
+                            capturedApp.apiClient.stopActiveEncodings(capturedSessionId)
+                        }
+                    }
+                }
+            },
+        )
+        FloatingPlayerHolder.setActive(floatingSession)
+        handedOffToFloating = true
+        progressReportJob?.cancel()
+        FloatingPlayerService.start(this)
+        if (moveToBack) {
+            moveTaskToBack(true)
+        }
+        finish()
     }
 
     private fun isWifiOrEthernetNetwork(): Boolean {
@@ -2295,7 +2419,7 @@ class PlayerActivity : ComponentActivity() {
                         showEpisodesButton = seriesEpisodesState.value.isNotEmpty() && !inWatchParty,
                         speedLabel = PipPolicy.formatFixedSpeedButtonLabel(baseSpeed),
                         speedHighlighted = PipPolicy.isCustomFixedSpeed(baseSpeed),
-                        showPipButton = pipSupported,
+                        showPipButton = true,
                         aspectToastLabel = null,
                         onBack = onBack,
                         onOpenEpisodes = { showEpisodesSheet = true },
@@ -2578,6 +2702,43 @@ class PlayerActivity : ComponentActivity() {
                 },
                 onDismiss = { showSpeedDialog = false },
             )
+        }
+
+        if (!isInPipMode && showOverlayPermissionDialogState.value) {
+            LgBottomSheet(
+                visible = true,
+                onDismiss = { showOverlayPermissionDialogState.value = false },
+                title = "开启大尺寸悬浮窗",
+                initialDetent = LgSheetDetent.Half,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = LgSpacing.pageHorizontal, vertical = LgSpacing.s4),
+                    verticalArrangement = Arrangement.spacedBy(LgSpacing.s12),
+                ) {
+                    Text(
+                        text = "开启「显示在其他应用上层」权限后，悬浮小窗默认更大，且支持双指捏合自由放大/缩小。",
+                        style = LgTheme.type.footnote,
+                        color = LgTheme.colors.label2,
+                    )
+                    TrackRow(
+                        label = "去开启悬浮窗权限（推荐）",
+                        selected = true,
+                        onClick = { openOverlayPermissionSettings() },
+                    )
+                    if (pipSupported) {
+                        TrackRow(
+                            label = "暂用系统小窗（PiP）",
+                            selected = false,
+                            onClick = {
+                                showOverlayPermissionDialogState.value = false
+                                enterPipModeIfSupported()
+                            },
+                        )
+                    }
+                }
+            }
         }
 
         if (!isInPipMode && showEpisodesSheet && seriesEpisodesState.value.isNotEmpty()) {
@@ -3160,6 +3321,21 @@ class PlayerActivity : ComponentActivity() {
 
         private fun formatSpeedBadge(speed: Double): String =
             "${String.format(Locale.US, "%.1f", speed)}x ▶▶"
+
+        fun createReturnFromFloatingIntent(
+            context: Context,
+            itemId: String,
+            title: String,
+            seriesId: String? = null,
+        ): Intent = Intent(context, PlayerActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_ITEM_ID, itemId)
+            if (!seriesId.isNullOrBlank()) {
+                putExtra(EXTRA_SERIES_ID, seriesId)
+            }
+            putExtra(EXTRA_TITLE, title)
+            putExtra(EXTRA_RESUME_TICKS, 0L)
+        }
 
         fun createIntent(
             context: Context,

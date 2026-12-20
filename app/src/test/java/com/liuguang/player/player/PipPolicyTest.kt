@@ -60,4 +60,30 @@ class PipPolicyTest {
         assertEquals("0.75x", PipPolicy.formatFixedSpeedButtonLabel(0.75))
         assertEquals("1.25x", PipPolicy.formatFixedSpeedButtonLabel(1.25))
     }
+
+    @Test
+    fun `computeFloatingWindowSize defaults to 82 percent of portrait width for 16_9`() {
+        val (w, h) = PipPolicy.computeFloatingWindowSize(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            videoAspect = 0.0,
+        )
+        assertEquals(886, w)
+        assertEquals(498.0, h.toDouble(), 3.0)
+    }
+
+    @Test
+    fun `nextFloatingWidthFraction cycles medium large extra-large`() {
+        assertEquals(0.82f, PipPolicy.nextFloatingWidthFraction(0.65f), 0.001f)
+        assertEquals(0.96f, PipPolicy.nextFloatingWidthFraction(0.82f), 0.001f)
+        assertEquals(0.65f, PipPolicy.nextFloatingWidthFraction(0.96f), 0.001f)
+    }
+
+    @Test
+    fun `clampFloatingPosition keeps window inside screen bounds`() {
+        assertEquals(0 to 0, PipPolicy.clampFloatingPosition(-100, -50, 800, 450, 1080, 2400))
+        assertEquals(280 to 1950, PipPolicy.clampFloatingPosition(900, 2300, 800, 450, 1080, 2400))
+    }
 }
