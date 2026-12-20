@@ -9,15 +9,15 @@ import org.junit.Test
 
 class SpeedSyncGuardTest {
     @Test
-    fun normalSpeedDriftNeverSeeksAndEmergencyNeedsSustainedSevereDrift() {
+    fun normalSpeedDriftNeverSeeksAndEmergencyDowngradesThenSeeks() {
         val guard = SpeedSyncGuard()
         guard.onLongPressStart()
-        fun sample(avsync: Double, pts: Double, now: Long) = SpeedMonitorSample(
+        fun sample(avsync: Double, pts: Double, now: Long, speed: Double = 2.0, fps: Double = 60.0) = SpeedMonitorSample(
             avsyncSec = avsync,
             audioPtsSec = pts,
             estimatedVfFps = 59.0,
-            containerFps = 30.0,
-            activeSpeed = 2.0,
+            containerFps = fps,
+            activeSpeed = speed,
             nowMs = now,
         )
 
@@ -32,16 +32,25 @@ class SpeedSyncGuardTest {
         // 自己收回来就清零
         assertFalse(guard.evaluateTick(sample(0.4, 111.0, 3_500L)).shouldCatchUpSeek)
 
-        // 连续两次 >1.5s -> 兜底 seek 一次到音频 PTS
-        assertFalse(guard.evaluateTick(sample(2.0, 120.0, 4_000L)).shouldCatchUpSeek)
-        val a = guard.evaluateTick(sample(2.2, 121.0, 4_500L))
+        // 0.5.7 回归：4K 60fps 下 estimatedVfFps=59 对 60Hz 上限看不出过载，
+        // 连续两次 >1.5s 漂移在 2x 下优先自动降档到 1.5x（不硬 seek）
+        assertFalse(guard.evaluateTick(sample(2.0, 120.0, 4_000L, speed = 2.0)).shouldCatchUpSeek)
+        val down = guard.evaluateTick(sample(2.2, 121.0, 4_500L, speed = 2.0))
+        assertFalse(down.shouldCatchUpSeek)
+        assertEquals(1.5, down.downgradedSpeed!!, 0.001)
+        assertEquals(1.5, guard.maxSmoothSpeedForPlayback, 0.001)
+        assertEquals(0, down.catchUpCount)
+
+        // 已降到 1.5x 后若仍连续两次 >1.5s -> 兜底 seek 一次到音频 PTS
+        assertFalse(guard.evaluateTick(sample(2.0, 125.0, 5_000L, speed = 1.5)).shouldCatchUpSeek)
+        val a = guard.evaluateTick(sample(2.2, 126.0, 5_500L, speed = 1.5))
         assertTrue(a.shouldCatchUpSeek)
-        assertEquals(121.0, a.catchUpTargetSec, 0.001)
+        assertEquals(126.0, a.catchUpTargetSec, 0.001)
         assertEquals(1, a.catchUpCount)
 
         // 5s 冷却内即使还严重漂移也不再 seek
-        assertFalse(guard.evaluateTick(sample(2.0, 123.0, 5_000L)).shouldCatchUpSeek)
-        assertFalse(guard.evaluateTick(sample(2.0, 124.0, 5_500L)).shouldCatchUpSeek)
+        assertFalse(guard.evaluateTick(sample(2.0, 128.0, 6_000L, speed = 1.5)).shouldCatchUpSeek)
+        assertFalse(guard.evaluateTick(sample(2.0, 129.0, 6_500L, speed = 1.5)).shouldCatchUpSeek)
         assertEquals(1, guard.catchUpCount)
     }
 

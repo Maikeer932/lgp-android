@@ -306,9 +306,9 @@ class SessionStore(context: Context) {
         prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, ms).apply()
     }
 
-    // 0.5.6 起默认开：倍速时解码跟不上就主动丢帧，比硬撑流畅；开关还在，可手动关
+    // 0.5.7 改回默认关：Android MediaCodec 硬解下 decoder+vo 丢帧会导致解码管线卡顿成慢动作；仅软解模式生效
     fun isSpeedFramedropDecoderEnabled(): Boolean =
-        prefs.getBoolean(KEY_SPEED_FRAMEDROP_DECODER, true)
+        prefs.getBoolean(KEY_SPEED_FRAMEDROP_DECODER, false)
 
     fun setSpeedFramedropDecoderEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SPEED_FRAMEDROP_DECODER, enabled).apply()

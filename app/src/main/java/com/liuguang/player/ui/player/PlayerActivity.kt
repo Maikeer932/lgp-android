@@ -2640,7 +2640,7 @@ class PlayerActivity : ComponentActivity() {
                 )
                 PlayerSwitchRow(
                     title = "倍速解码丢帧 (decoder+vo)",
-                    subtitle = "默认开：倍速期间允许解码器丢帧保流畅，松手恢复 vo",
+                    subtitle = "仅软解生效：硬解下保持 vo 丢帧，避免 MediaCodec 慢动作",
                     checked = speedFramedropDecoder,
                     onCheckedChange = onToggleSpeedFramedropDecoder,
                 )

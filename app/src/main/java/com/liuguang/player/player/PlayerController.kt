@@ -768,8 +768,12 @@ class PlayerController(
             if (released) return
             try {
                 if (boostActive) {
-                    if (framedropDecoder) {
+                    // MediaCodec 硬解下 framedrop=decoder+vo 会触发 AVDISCARD_NONREF 导致解码停顿成慢动作，
+                    // 仅软解模式允许 decoder+vo，硬解一律保持 framedrop=vo。
+                    if (framedropDecoder && currentDecodeMode == DecodeMode.SW) {
                         instance.setPropertyString("framedrop", "decoder+vo")
+                    } else {
+                        instance.setPropertyString("framedrop", "vo")
                     }
                     if (displayDesync) {
                         instance.setPropertyString("video-sync", "display-desync")

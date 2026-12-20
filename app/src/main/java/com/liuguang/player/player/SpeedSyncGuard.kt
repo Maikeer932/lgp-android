@@ -64,26 +64,22 @@ class SpeedSyncGuard {
         var doCatchUp = false
         var catchUpTarget = 0.0
 
-        // 1. 失控兜底：漂移超 1.5s 且连续两次采样（约 1s）都没自己收回来，才 seek 一次。
-        //    正常倍速漂移交给 mpv 丢帧处理，这里不插手。
+        // 1. 失控检测：漂移超 1.5s 且连续两次采样（约 1s）都没自己收回来。
+        //    0.5.7：如果当前倍速还高于 1.5x（例如 4K 60fps 片源，targetFps 被 60Hz 封顶导致帧率比看不出过载），
+        //    优先自动降档让解码器喘口气；已降到最低倍速仍失控才做一次兜底 seek。
+        var severeDriftTriggered = false
         if (sample.activeSpeed > 1.0 && abs(sample.avsyncSec) > CATCHUP_AVSYNC_THRESHOLD_SEC) {
             severeDriftSamples++
         } else {
             severeDriftSamples = 0
         }
-        if (
-            severeDriftSamples >= CATCHUP_CONSECUTIVE_SAMPLES &&
-            sample.audioPtsSec > 0.0 &&
-            (sample.nowMs - lastCatchUpMs) >= CATCHUP_COOLDOWN_MS
-        ) {
-            doCatchUp = true
-            catchUpTarget = sample.audioPtsSec
-            lastCatchUpMs = sample.nowMs
-            catchUpCount++
+        if (severeDriftSamples >= CATCHUP_CONSECUTIVE_SAMPLES) {
+            severeDriftTriggered = true
             severeDriftSamples = 0
         }
 
-        // 2. Auto speed downgrade if actual vf fps stays < 80% of target for 2 consecutive seconds
+        // 2. Auto speed downgrade if actual vf fps stays < 80% of target for 2 consecutive seconds,
+        //    or if sustained severe A/V drift proves the decoder cannot keep up with current speed.
         val targetFps = if (sample.containerFps > 1.0 && sample.activeSpeed > 1.0) {
             min(sample.containerFps * sample.activeSpeed, DISPLAY_FPS_CAP)
         } else {
@@ -93,7 +89,15 @@ class SpeedSyncGuard {
         var downgradedSpeed: Double? = null
         var notice: String? = null
 
-        if (targetFps > 0.0 && sample.activeSpeed > MIN_AUTO_SPEED) {
+        if (severeDriftTriggered && sample.activeSpeed > MIN_AUTO_SPEED) {
+            val nextSpeed = nextLowerSpeed(sample.activeSpeed)
+            if (nextSpeed < sample.activeSpeed) {
+                downgradedSpeed = nextSpeed
+                maxSmoothSpeedForPlayback = min(maxSmoothSpeedForPlayback, nextSpeed)
+                notice = "已降到 ${formatSpeedShort(nextSpeed)}（此片手机跟不上 ${formatSpeedShort(sample.activeSpeed)}）"
+                lowFpsStartMs = 0L
+            }
+        } else if (targetFps > 0.0 && sample.activeSpeed > MIN_AUTO_SPEED) {
             val ratio = sample.estimatedVfFps / targetFps
             if (ratio < FPS_RATIO_THRESHOLD) {
                 if (lowFpsStartMs == 0L) {
@@ -112,6 +116,18 @@ class SpeedSyncGuard {
             }
         } else {
             lowFpsStartMs = 0L
+        }
+
+        if (
+            severeDriftTriggered &&
+            downgradedSpeed == null &&
+            sample.audioPtsSec > 0.0 &&
+            (sample.nowMs - lastCatchUpMs) >= CATCHUP_COOLDOWN_MS
+        ) {
+            doCatchUp = true
+            catchUpTarget = sample.audioPtsSec
+            lastCatchUpMs = sample.nowMs
+            catchUpCount++
         }
 
         return SpeedMonitorAction(
