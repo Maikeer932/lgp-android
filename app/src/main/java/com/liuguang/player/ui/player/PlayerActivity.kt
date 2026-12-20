@@ -1,7 +1,15 @@
 package com.liuguang.player.ui.player
 
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.Icon as AndroidIcon
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -10,11 +18,13 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.util.Rational
 import android.view.HapticFeedbackConstants
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
@@ -120,6 +130,7 @@ import com.liuguang.player.player.GestureDirection
 import com.liuguang.player.player.Http403RetryPolicy
 import com.liuguang.player.player.IntroRange
 import com.liuguang.player.player.IntroSkipDetector
+import com.liuguang.player.player.PipPolicy
 import com.liuguang.player.player.PlaybackSpeedSession
 import com.liuguang.player.player.PlaybackStarter
 import com.liuguang.player.player.PlaybackStreamResolver
@@ -221,12 +232,48 @@ class PlayerActivity : ComponentActivity() {
     private val fallbackBannerState = mutableStateOf<String?>(null)
     private val autoFallbackReasonState = mutableStateOf<String?>(null)
     private var autoFallbackTriggered = false
+    private val isInPipModeState = mutableStateOf(false)
+    private var pipSupported = false
+    private var pipReceiverRegistered = false
     private lateinit var audioManager: AudioManager
+
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_PIP_CONTROL) return
+            if (!::playerController.isInitialized || isRestrictedMemberNow()) return
+            val stepSec = app.sessionStore.getDoubleTapSeekSeconds().toDouble()
+            when (intent.getIntExtra(EXTRA_PIP_CONTROL_TYPE, -1)) {
+                PIP_CONTROL_PLAY_PAUSE -> {
+                    if (playerController.isPlaying()) {
+                        playerController.pause()
+                        emitHostState("pause", explicitPaused = true)
+                    } else {
+                        playerController.play()
+                        emitHostState("play", explicitPaused = false)
+                    }
+                    updatePipParams()
+                }
+                PIP_CONTROL_SEEK_BACK -> {
+                    val target = (playerController.currentPosition() - stepSec).coerceAtLeast(0.0)
+                    performSeek(target, exact = false)
+                    emitHostState("seek", explicitPos = target)
+                }
+                PIP_CONTROL_SEEK_FORWARD -> {
+                    val dur = playerController.duration().coerceAtLeast(0.0)
+                    val raw = (playerController.currentPosition() + stepSec).coerceAtLeast(0.0)
+                    val target = if (dur > 0.0) raw.coerceAtMost(dur) else raw
+                    performSeek(target, exact = false)
+                    emitHostState("seek", explicitPos = target)
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         app = application as LiuguangApp
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        pipSupported = packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         playbackStarter = PlaybackStarter(app.apiClient)
         localProxyEnabledState.value = app.sessionStore.isLocalProxyEnabled()
         showDiagnosticsState.value = app.sessionStore.isDiagnosticsEnabled()
@@ -294,6 +341,8 @@ class PlayerActivity : ComponentActivity() {
                     showDiagnostics = showDiagnosticsState.value,
                     aspectMode = aspectModeState.value,
                     baseSpeed = baseSpeedState.doubleValue,
+                    isInPipMode = isInPipModeState.value,
+                    pipSupported = pipSupported,
                     speedFramedropDecoder = speedFramedropDecoderState.value,
                     speedDisplayDesync = speedDisplayDesyncState.value,
                     fallbackBanner = fallbackBannerState.value,
@@ -394,6 +443,8 @@ class PlayerActivity : ComponentActivity() {
                         }
                     },
                     onClearFallbackBanner = { fallbackBannerState.value = null },
+                    onEnterPip = { enterPipModeIfSupported() },
+                    onUpdatePipParams = { updatePipParams() },
                     onRetry = {
                         loadErrorState.value = null
                         reloadTrigger.intValue++
@@ -416,9 +467,41 @@ class PlayerActivity : ComponentActivity() {
         backgroundDisconnectJob = null
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val state = if (::playerController.isInitialized) playerController.state.value else null
+        val shouldAuto = PipPolicy.shouldAutoEnterPip(
+            isPlaying = state?.isPlaying == true,
+            hasError = loadErrorState.value != null || state?.errorMessage != null,
+            isFinishing = isFinishing,
+            pipSupported = pipSupported,
+        )
+        if (shouldAuto && !isInPictureInPictureMode) {
+            enterPipModeIfSupported()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState.value = isInPictureInPictureMode
+        if (isInPictureInPictureMode) {
+            registerPipReceiver()
+        } else {
+            unregisterPipReceiver()
+            try {
+                configureFullscreen()
+            } catch (e: Throwable) {
+                Log.w(TAG, "configureFullscreen after PiP exit failed", e)
+            }
+        }
+    }
+
     override fun onPause() {
         super.onPause()
-        if (::playerController.isInitialized) {
+        if (::playerController.isInitialized && PipPolicy.shouldPauseOnActivityPause(isInPictureInPictureMode)) {
             playerController.pause()
             reportProgressOnPause()
         }
@@ -426,6 +509,10 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (::playerController.isInitialized && PipPolicy.shouldPauseOnActivityStop(isInPictureInPictureMode, isFinishing)) {
+            playerController.pause()
+            reportProgressOnPause()
+        }
         if (isFinishing) {
             reportStoppedOnce()
             watchRoomClient?.leaveAndClose()
@@ -442,6 +529,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unregisterPipReceiver()
         backgroundDisconnectJob?.cancel()
         watchEventsJob?.cancel()
         progressReportJob?.cancel()
@@ -455,6 +543,112 @@ class PlayerActivity : ComponentActivity() {
         }
         PlayerController.clearDiskCache(this)
         super.onDestroy()
+    }
+
+    private fun registerPipReceiver() {
+        if (pipReceiverRegistered) return
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                pipActionReceiver,
+                IntentFilter(ACTION_PIP_CONTROL),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            pipReceiverRegistered = true
+        } catch (e: Throwable) {
+            Log.w(TAG, "registerPipReceiver failed", e)
+        }
+    }
+
+    private fun unregisterPipReceiver() {
+        if (!pipReceiverRegistered) return
+        try {
+            unregisterReceiver(pipActionReceiver)
+        } catch (_: Throwable) {
+        } finally {
+            pipReceiverRegistered = false
+        }
+    }
+
+    private fun buildPipPendingIntent(controlType: Int, requestCode: Int): PendingIntent {
+        val intent = Intent(ACTION_PIP_CONTROL)
+            .setPackage(packageName)
+            .putExtra(EXTRA_PIP_CONTROL_TYPE, controlType)
+        return PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun buildPipParams(): PictureInPictureParams {
+        val state = if (::playerController.isInitialized) playerController.state.value else null
+        val (num, den) = PipPolicy.computeAspectRatio(
+            videoWidth = state?.videoWidth ?: 0,
+            videoHeight = state?.videoHeight ?: 0,
+            videoAspect = state?.videoAspect ?: 0.0,
+        )
+        val isPlaying = state?.isPlaying == true
+        val actions = if (isRestrictedMemberNow()) {
+            emptyList()
+        } else {
+            listOf(
+                RemoteAction(
+                    AndroidIcon.createWithResource(this, R.drawable.ic_replay_10),
+                    "后退",
+                    "后退",
+                    buildPipPendingIntent(PIP_CONTROL_SEEK_BACK, REQ_PIP_SEEK_BACK),
+                ),
+                RemoteAction(
+                    AndroidIcon.createWithResource(
+                        this,
+                        if (isPlaying) R.drawable.ic_pause else R.drawable.ic_lg_play_filled,
+                    ),
+                    if (isPlaying) "暂停" else "播放",
+                    if (isPlaying) "暂停" else "播放",
+                    buildPipPendingIntent(PIP_CONTROL_PLAY_PAUSE, REQ_PIP_PLAY_PAUSE),
+                ),
+                RemoteAction(
+                    AndroidIcon.createWithResource(this, R.drawable.ic_forward_10),
+                    "前进",
+                    "前进",
+                    buildPipPendingIntent(PIP_CONTROL_SEEK_FORWARD, REQ_PIP_SEEK_FORWARD),
+                ),
+            )
+        }
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(num, den))
+            .setActions(actions)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val canAuto = PipPolicy.shouldAutoEnterPip(
+                isPlaying = isPlaying,
+                hasError = loadErrorState.value != null || state?.errorMessage != null,
+                isFinishing = isFinishing,
+                pipSupported = pipSupported,
+            )
+            builder.setAutoEnterEnabled(canAuto)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams() {
+        if (!pipSupported || !::playerController.isInitialized || isFinishing || isDestroyed) return
+        try {
+            setPictureInPictureParams(buildPipParams())
+        } catch (e: Throwable) {
+            Log.w(TAG, "setPictureInPictureParams failed", e)
+        }
+    }
+
+    private fun enterPipModeIfSupported() {
+        if (!pipSupported || isInPictureInPictureMode || isFinishing || isDestroyed) return
+        try {
+            enterPictureInPictureMode(buildPipParams())
+        } catch (e: Throwable) {
+            Log.w(TAG, "enterPictureInPictureMode failed", e)
+        }
     }
 
     private fun isWifiOrEthernetNetwork(): Boolean {
@@ -857,6 +1051,14 @@ class PlayerActivity : ComponentActivity() {
             if (pendingInitialPaused) {
                 playerController.pause()
             }
+        } else if (!isRestrictedMemberNow() && PipPolicy.isCustomFixedSpeed(speedSession.baseSpeed)) {
+            val fixedSpd = speedSession.activeSpeed
+            playerController.setSpeed(fixedSpd)
+            playerController.applySpeedBoostOptions(
+                boostActive = fixedSpd > 1.01,
+                framedropDecoder = speedFramedropDecoderState.value,
+                displayDesync = speedDisplayDesyncState.value,
+            )
         }
         if (playingReportedForCurrentStart || currentMediaSourceId.isBlank()) return
         playingReportedForCurrentStart = true
@@ -1058,6 +1260,8 @@ class PlayerActivity : ComponentActivity() {
         showDiagnostics: Boolean,
         aspectMode: VideoAspectMode,
         baseSpeed: Double,
+        isInPipMode: Boolean,
+        pipSupported: Boolean,
         speedFramedropDecoder: Boolean,
         speedDisplayDesync: Boolean,
         fallbackBanner: String?,
@@ -1090,6 +1294,8 @@ class PlayerActivity : ComponentActivity() {
         onToggleLocalProxy: (Boolean) -> Unit,
         onApplyFallbackDecision: (FallbackDecision) -> Unit,
         onClearFallbackBanner: () -> Unit,
+        onEnterPip: () -> Unit,
+        onUpdatePipParams: () -> Unit,
         onRetry: () -> Unit,
         onBack: () -> Unit,
     ) {
@@ -1289,6 +1495,7 @@ class PlayerActivity : ComponentActivity() {
         var unlockButtonVisible by remember { mutableStateOf(false) }
         var showSubDialog by remember { mutableStateOf(false) }
         var showAudioDialog by remember { mutableStateOf(false) }
+        var showSpeedDialog by remember { mutableStateOf(false) }
         var showEpisodesSheet by remember { mutableStateOf(false) }
         var diagnostics by remember { mutableStateOf(PlayerDiagnostics()) }
         var proxyStats by remember { mutableStateOf(ProxyConnectionStats()) }
@@ -1340,11 +1547,18 @@ class PlayerActivity : ComponentActivity() {
                     val newSpd = if (speedSession.isLongPressActive) {
                         speedSession.overrideLongPressSpeed(action.downgradedSpeed)
                     } else {
-                        speedSession.setBaseSpeed(action.downgradedSpeed)
+                        speedSession.setBaseSpeed(action.downgradedSpeed).also {
+                            baseSpeedState.doubleValue = it
+                        }
                     }
                     controller.setSpeed(newSpd)
                     if (!action.downgradeNotice.isNullOrBlank()) {
-                        longPressSpeedText = action.downgradeNotice
+                        if (speedSession.isLongPressActive) {
+                            longPressSpeedText = action.downgradeNotice
+                        } else {
+                            aspectToastText = action.downgradeNotice
+                            aspectToastSeq++
+                        }
                     }
                 }
             }
@@ -1364,6 +1578,29 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
+        LaunchedEffect(isInPipMode) {
+            if (isInPipMode) {
+                showSubDialog = false
+                showAudioDialog = false
+                showSpeedDialog = false
+                showEpisodesSheet = false
+            }
+        }
+
+        LaunchedEffect(
+            state.isPlaying,
+            state.videoWidth,
+            state.videoHeight,
+            state.videoAspect,
+            loadError,
+            state.errorMessage,
+            isRestrictedMember,
+        ) {
+            if (pipSupported) {
+                onUpdatePipParams()
+            }
+        }
+
         LaunchedEffect(
             controlsVisible,
             isLocked,
@@ -1371,6 +1608,7 @@ class PlayerActivity : ComponentActivity() {
             isSeeking,
             showSubDialog,
             showAudioDialog,
+            showSpeedDialog,
         ) {
             if (
                 controlsVisible &&
@@ -1378,7 +1616,8 @@ class PlayerActivity : ComponentActivity() {
                 state.isPlaying &&
                 !isSeeking &&
                 !showSubDialog &&
-                !showAudioDialog
+                !showAudioDialog &&
+                !showSpeedDialog
             ) {
                 delay(4_000L)
                 controlsVisible = false
@@ -1459,8 +1698,9 @@ class PlayerActivity : ComponentActivity() {
         ) {
             val containerWidthPx = constraints.maxWidth.coerceAtLeast(1)
             val containerHeightPx = constraints.maxHeight.coerceAtLeast(1)
+            val effectiveAspectMode = if (isInPipMode) VideoAspectMode.FIT else aspectMode
             val surfaceSize = remember(
-                aspectMode,
+                effectiveAspectMode,
                 containerWidthPx,
                 containerHeightPx,
                 state.videoWidth,
@@ -1468,7 +1708,7 @@ class PlayerActivity : ComponentActivity() {
                 state.videoAspect,
             ) {
                 VideoAspectCalculator.computeSurfaceSize(
-                    mode = aspectMode,
+                    mode = effectiveAspectMode,
                     containerWidthPx = containerWidthPx,
                     containerHeightPx = containerHeightPx,
                     videoWidth = state.videoWidth,
@@ -1514,7 +1754,8 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // Unified gesture layer: tap, long-press speed (1.5x/2x/3x), horizontal seek,
-            // left brightness, right volume, and screen-lock suppression
+            // left brightness, right volume, and screen-lock suppression (disabled in PiP)
+            if (!isInPipMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1778,11 +2019,12 @@ class PlayerActivity : ComponentActivity() {
                         }
                     },
             )
+            }
 
             // Long-press speed badge (top-center, subtle breathing only while held)
             val lgColors = LgTheme.colors
             val motionEnabled = rememberDecorativeMotionEnabled()
-            if (!longPressSpeedText.isNullOrBlank()) {
+            if (!isInPipMode && !longPressSpeedText.isNullOrBlank()) {
                 val pulseAlphaState = if (motionEnabled) {
                     val tr = rememberInfiniteTransition(label = "speedPulse")
                     tr.animateFloat(
@@ -1823,7 +2065,7 @@ class PlayerActivity : ComponentActivity() {
 
             // Center gesture HUD: seek preview / brightness / volume (aspect/double-tap toast rendered separately below)
             val centerPrimary = seekGesturePrimary ?: levelHudText
-            if (!centerPrimary.isNullOrBlank()) {
+            if (!isInPipMode && !centerPrimary.isNullOrBlank()) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -1849,7 +2091,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // Locked mode: only show glass unlock button when tapped
-            if (isLocked && unlockButtonVisible) {
+            if (!isInPipMode && isLocked && unlockButtonVisible) {
                 PlayerGlassCircleButton(
                     iconRes = R.drawable.ic_lock,
                     contentDescription = "解锁屏幕",
@@ -1868,7 +2110,7 @@ class PlayerActivity : ComponentActivity() {
 
             // Aspect ratio / double-tap seek toast (single clean pill, fade in/out at screen center)
             AnimatedVisibility(
-                visible = centerPrimary.isNullOrBlank() && !aspectToastText.isNullOrBlank(),
+                visible = !isInPipMode && centerPrimary.isNullOrBlank() && !aspectToastText.isNullOrBlank(),
                 enter = fadeIn(animationSpec = LgMotion.fadeFast()),
                 exit = fadeOut(animationSpec = LgMotion.fadeFast()),
                 modifier = Modifier.align(Alignment.Center),
@@ -1882,15 +2124,19 @@ class PlayerActivity : ComponentActivity() {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(
-                            start = LgSpacing.s32,
-                            end = LgSpacing.s32,
-                            bottom = if (controlsVisible) 96.dp else 28.dp,
+                            start = if (isInPipMode) LgSpacing.s8 else LgSpacing.s32,
+                            end = if (isInPipMode) LgSpacing.s8 else LgSpacing.s32,
+                            bottom = when {
+                                isInPipMode -> 8.dp
+                                controlsVisible -> 96.dp
+                                else -> 28.dp
+                            },
                         ),
                 ) {
                     Text(
                         text = state.overlaySubtitleText,
                         color = lgColors.label,
-                        style = LgTheme.type.headline.copy(
+                        style = (if (isInPipMode) LgTheme.type.caption1 else LgTheme.type.headline).copy(
                             shadow = androidx.compose.ui.graphics.Shadow(
                                 color = Color.Black.copy(alpha = 0.88f),
                                 offset = androidx.compose.ui.geometry.Offset(0f, 2f),
@@ -1903,6 +2149,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // 0.3.1 播放页右上角实时显示当前下载网速（MB/s 或 KB/s）
+            if (!isInPipMode) {
             run {
                 val bps = liveNetSpeedBytesPerSec.coerceAtLeast(0.0)
                 val netLabel = when {
@@ -1927,9 +2174,10 @@ class PlayerActivity : ComponentActivity() {
                     )
                 }
             }
+            }
 
             // Auto-fallback notification banner
-            if (!fallbackBanner.isNullOrBlank()) {
+            if (!isInPipMode && !fallbackBanner.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1947,7 +2195,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // Diagnostics overlay (toggled from player settings)
-            if (showDiagnostics) {
+            if (!isInPipMode && showDiagnostics) {
                 DiagnosticsOverlay(
                     diag = diagnostics,
                     timing = state.startupTiming,
@@ -1997,7 +2245,7 @@ class PlayerActivity : ComponentActivity() {
                 }
 
                 AnimatedVisibility(
-                    visible = controlsVisible && !isLocked,
+                    visible = !isInPipMode && controlsVisible && !isLocked,
                     enter = fadeIn(animationSpec = LgMotion.fadeFast()),
                     exit = fadeOut(animationSpec = LgMotion.fadeFast()),
                     modifier = Modifier.fillMaxSize(),
@@ -2017,9 +2265,19 @@ class PlayerActivity : ComponentActivity() {
                         isSeeking = isSeeking,
                         isRestrictedMember = isRestrictedMember,
                         showEpisodesButton = seriesEpisodesState.value.isNotEmpty() && !inWatchParty,
+                        speedLabel = PipPolicy.formatFixedSpeedButtonLabel(baseSpeed),
+                        speedHighlighted = PipPolicy.isCustomFixedSpeed(baseSpeed),
+                        showPipButton = pipSupported,
                         aspectToastLabel = null,
                         onBack = onBack,
                         onOpenEpisodes = { showEpisodesSheet = true },
+                        onOpenSpeed = {
+                            if (isRestrictedMember) {
+                                onShowWatchPartyToast("进度跟随房主")
+                            } else {
+                                showSpeedDialog = true
+                            }
+                        },
                         onOpenSubtitles = { showSubDialog = true },
                         onOpenAudio = { showAudioDialog = true },
                         onCycleAspect = {
@@ -2028,6 +2286,7 @@ class PlayerActivity : ComponentActivity() {
                             aspectToastText = nextMode.label
                             aspectToastSeq++
                         },
+                        onEnterPip = onEnterPip,
                         onLock = {
                             isLocked = true
                             controlsVisible = false
@@ -2078,7 +2337,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // Watch Party persistent overlays (visible even if playback errored so member can stay & chat)
-            if (inWatchParty) {
+            if (!isInPipMode && inWatchParty) {
                 WatchPartyTopPill(
                     snapshot = roomSnapshot,
                     chatExpanded = chatExpanded,
@@ -2119,7 +2378,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // Stall prompt banner (original quality, >= 3 stalls in 60s, once per item)
-            if (stallPromptVisibleState.value && !inWatchParty) {
+            if (!isInPipMode && stallPromptVisibleState.value && !inWatchParty) {
                 val hasMultiRoutes = (app.sessionStore.getActiveServer()?.urls?.size ?: 0) > 1
                 if (hasMultiRoutes) {
                     Row(
@@ -2145,7 +2404,7 @@ class PlayerActivity : ComponentActivity() {
 
             // Skip Intro button (when server provides IntroStart/IntroEnd chapters)
             val introRange = introRangeState.value
-            if (!isLocked && !inWatchParty && IntroSkipDetector.shouldShowSkipButton(introRange, state.positionSec)) {
+            if (!isInPipMode && !isLocked && !inWatchParty && IntroSkipDetector.shouldShowSkipButton(introRange, state.positionSec)) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -2170,7 +2429,7 @@ class PlayerActivity : ComponentActivity() {
 
             // Auto Next Episode countdown card (last 10 seconds)
             val nextEp = nextEpisodeState.value
-            if (!inWatchParty && AutoNextEpisodePolicy.shouldShowCountdown(
+            if (!isInPipMode && !inWatchParty && AutoNextEpisodePolicy.shouldShowCountdown(
                     hasNextEpisode = nextEp != null,
                     cancelledByUser = autoNextCancelledState.value,
                     positionSec = state.positionSec,
@@ -2208,7 +2467,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // Watch Party toast banner (e.g. "进度跟随房主", "你成为房主了", rate_limited)
-            if (!watchPartyToast.isNullOrBlank()) {
+            if (!isInPipMode && !watchPartyToast.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -2226,7 +2485,7 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
-        if (showMembersDialog && inWatchParty) {
+        if (!isInPipMode && showMembersDialog && inWatchParty) {
             WatchPartyMembersDialog(
                 roomCode = roomSnapshot.roomCode,
                 hostUserId = roomSnapshot.hostUserId,
@@ -2237,7 +2496,7 @@ class PlayerActivity : ComponentActivity() {
             )
         }
 
-        if (showHostLeaveDialog && inWatchParty) {
+        if (!isInPipMode && showHostLeaveDialog && inWatchParty) {
             val nextHostName = roomSnapshot.members
                 .firstOrNull { it.userId != roomSnapshot.you?.userId }
                 ?.name
@@ -2248,7 +2507,7 @@ class PlayerActivity : ComponentActivity() {
             )
         }
 
-        if (showSubDialog) {
+        if (!isInPipMode && showSubDialog) {
             TrackSelectionDialog(
                 title = "选择字幕",
                 tracks = state.subtitleTracks,
@@ -2263,7 +2522,7 @@ class PlayerActivity : ComponentActivity() {
             )
         }
 
-        if (showAudioDialog) {
+        if (!isInPipMode && showAudioDialog) {
             TrackSelectionDialog(
                 title = "选择音轨",
                 tracks = state.audioTracks,
@@ -2280,7 +2539,20 @@ class PlayerActivity : ComponentActivity() {
             )
         }
 
-        if (showEpisodesSheet && seriesEpisodesState.value.isNotEmpty()) {
+        if (!isInPipMode && showSpeedDialog) {
+            SpeedSelectionDialog(
+                currentSpeed = baseSpeed,
+                onSelect = { speed ->
+                    onSelectBaseSpeed(speed)
+                    aspectToastText = "倍速 ${PipPolicy.formatSpeedValue(speed)}"
+                    aspectToastSeq++
+                    showSpeedDialog = false
+                },
+                onDismiss = { showSpeedDialog = false },
+            )
+        }
+
+        if (!isInPipMode && showEpisodesSheet && seriesEpisodesState.value.isNotEmpty()) {
             LgBottomSheet(
                 visible = true,
                 onDismiss = { showEpisodesSheet = false },
@@ -2681,6 +2953,41 @@ class PlayerActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun SpeedSelectionDialog(
+        currentSpeed: Double,
+        onSelect: (Double) -> Unit,
+        onDismiss: () -> Unit,
+    ) {
+        val speeds = remember { PlaybackSpeedSession.PRESET_SPEEDS }
+        LgBottomSheet(
+            visible = true,
+            onDismiss = onDismiss,
+            title = "播放倍速",
+            initialDetent = LgSheetDetent.Half,
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = LgSpacing.pageHorizontal),
+                verticalArrangement = Arrangement.spacedBy(LgSpacing.s8),
+            ) {
+                items(speeds, key = { "speed_$it" }) { speed ->
+                    val label = if (kotlin.math.abs(speed - 1.0) < 0.01) {
+                        "1.0x（正常）"
+                    } else {
+                        PipPolicy.formatSpeedValue(speed)
+                    }
+                    TrackRow(
+                        label = label,
+                        selected = kotlin.math.abs(speed - currentSpeed) < 0.01,
+                        onClick = { onSelect(speed) },
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
     private fun TrackSelectionDialog(
         title: String,
         tracks: List<TrackOption>,
@@ -2770,6 +3077,14 @@ class PlayerActivity : ComponentActivity() {
         private const val LONG_PRESS_TIMEOUT_MS = 450L
         private const val BACKGROUND_KEEPALIVE_MS = 5 * 60_000L
         private const val MAX_MEMORY_CHAT = 200
+        private const val ACTION_PIP_CONTROL = "com.liuguang.player.action.PIP_CONTROL"
+        private const val EXTRA_PIP_CONTROL_TYPE = "pip_control_type"
+        private const val PIP_CONTROL_PLAY_PAUSE = 1
+        private const val PIP_CONTROL_SEEK_BACK = 2
+        private const val PIP_CONTROL_SEEK_FORWARD = 3
+        private const val REQ_PIP_PLAY_PAUSE = 101
+        private const val REQ_PIP_SEEK_BACK = 102
+        private const val REQ_PIP_SEEK_FORWARD = 103
         private const val EXTRA_ITEM_ID = "item_id"
         private const val EXTRA_SERIES_ID = "series_id"
         private const val EXTRA_TITLE = "title"

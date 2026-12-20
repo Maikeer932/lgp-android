@@ -98,14 +98,16 @@ fun PlayerGlassPillButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    highlighted: Boolean = false,
 ) {
+    val colors = LgTheme.colors
     Box(
         modifier = modifier
             .height(36.dp)
             .lgLiquidGlassButton(
                 onClick = onClick,
                 shape = RoundedCornerShape(18.dp),
-                fillColor = Color.White.copy(alpha = 0.14f),
+                fillColor = if (highlighted) colors.tintSoft else Color.White.copy(alpha = 0.14f),
                 inheritBackdrop = false,
             )
             .padding(horizontal = 14.dp),
@@ -113,8 +115,8 @@ fun PlayerGlassPillButton(
     ) {
         Text(
             text = text,
-            style = LgTheme.type.footnote.copy(fontWeight = FontWeight.Medium),
-            color = Color.White,
+            style = LgTheme.type.footnote.copy(fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium),
+            color = if (highlighted) colors.tint else Color.White,
             maxLines = 1,
         )
     }
@@ -344,12 +346,17 @@ fun PlayerGlassControlsOverlay(
     isSeeking: Boolean = false,
     isRestrictedMember: Boolean = false,
     showEpisodesButton: Boolean = false,
+    speedLabel: String = "倍速",
+    speedHighlighted: Boolean = false,
+    showPipButton: Boolean = true,
     aspectToastLabel: String? = null,
     onBack: () -> Unit = {},
     onOpenEpisodes: () -> Unit = {},
+    onOpenSpeed: () -> Unit = {},
     onOpenSubtitles: () -> Unit = {},
     onOpenAudio: () -> Unit = {},
     onCycleAspect: () -> Unit = {},
+    onEnterPip: () -> Unit = {},
     onLock: () -> Unit = {},
     onSeekBack10: () -> Unit = {},
     onTogglePlayPause: () -> Unit = {},
@@ -392,6 +399,11 @@ fun PlayerGlassControlsOverlay(
             if (showEpisodesButton) {
                 PlayerGlassPillButton(text = "选集", onClick = onOpenEpisodes)
             }
+            PlayerGlassPillButton(
+                text = speedLabel,
+                onClick = onOpenSpeed,
+                highlighted = speedHighlighted,
+            )
             PlayerGlassCircleButton(
                 iconRes = R.drawable.ic_subtitles,
                 contentDescription = "字幕",
@@ -413,6 +425,15 @@ fun PlayerGlassControlsOverlay(
                 size = 44.dp,
                 iconSize = 21.dp,
             )
+            if (showPipButton) {
+                PlayerGlassCircleButton(
+                    iconRes = R.drawable.ic_lg_pip,
+                    contentDescription = "画中画",
+                    onClick = onEnterPip,
+                    size = 44.dp,
+                    iconSize = 21.dp,
+                )
+            }
         }
 
         // 左侧锁屏玻璃圆钮
