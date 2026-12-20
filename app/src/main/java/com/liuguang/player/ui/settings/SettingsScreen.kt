@@ -790,6 +790,9 @@ fun SettingsScreenContent(
 ) {
     val colors = LgTheme.colors
     val backdrop = LocalLgBackdrop.current
+    val app = LocalContext.current.applicationContext
+    val iconManager = remember(app) { LauncherIcons(app) }
+    var activeIcon by remember(iconManager) { mutableStateOf(iconManager.current()) }
     val groups = remember(
         decodeModeText,
         subtitlePrefText,
@@ -862,9 +865,9 @@ fun SettingsScreenContent(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Image(
-                painter = painterResource(id = R.drawable.ic_lg_brand_icon),
+                painter = painterResource(id = activeIcon?.preview ?: R.drawable.ic_lg_brand_icon),
                 contentDescription = "LGplayer 图标",
-                modifier = Modifier.size(46.dp),
+                modifier = Modifier.size(46.dp).clip(RoundedCornerShape(11.dp)),
             )
             Column(
                 modifier = Modifier.weight(1f),
@@ -918,6 +921,8 @@ fun SettingsScreenContent(
                 iconTint = Color.White,
             )
         }
+
+        LauncherIconSetting(iconManager, activeIcon) { activeIcon = it }
 
         groups.forEach { (header, rows) ->
             LgGroupedSection(
