@@ -108,4 +108,33 @@ class PipPolicyTest {
         )
         assertEquals(2.222, num.toDouble() / den.toDouble(), 0.005)
     }
+
+    @Test
+    fun `computeMiniWindowSurfaceSize scales up in FILL mode when OEM clamps PiP to 16_9`() {
+        val clamped = VideoAspectCalculator.computeMiniWindowSurfaceSize(
+            mode = VideoAspectMode.FILL,
+            containerWidthPx = 480,
+            containerHeightPx = 270,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            videoAspect = 16.0 / 9.0,
+            fullscreenAspect = 2400.0 / 1080.0,
+        )
+        // 2.222 / 1.778 = 1.25 -> 480*1.25 = 600, 270*1.25 = 338
+        assertEquals(600, clamped.widthPx)
+        assertEquals(338, clamped.heightPx)
+
+        // When mini-window already matches 20:9 fullscreen aspect, no double-scale
+        val matched = VideoAspectCalculator.computeMiniWindowSurfaceSize(
+            mode = VideoAspectMode.FILL,
+            containerWidthPx = 886,
+            containerHeightPx = 399,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            videoAspect = 16.0 / 9.0,
+            fullscreenAspect = 2400.0 / 1080.0,
+        )
+        assertEquals(886, matched.widthPx)
+        assertEquals(498, matched.heightPx)
+    }
 }

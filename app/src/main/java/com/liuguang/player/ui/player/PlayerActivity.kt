@@ -290,6 +290,11 @@ class PlayerActivity : ComponentActivity() {
         localProxyEnabledState.value = app.sessionStore.isLocalProxyEnabled()
         showDiagnosticsState.value = app.sessionStore.isDiagnosticsEnabled()
         aspectModeState.value = VideoAspectMode.fromId(app.sessionStore.getVideoAspectModeId())
+        val dm = resources.displayMetrics
+        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+            lastFullscreenAspect = maxOf(dm.widthPixels, dm.heightPixels).toDouble() /
+                minOf(dm.widthPixels, dm.heightPixels).toDouble()
+        }
         qualityLimitState.value = app.sessionStore.getQualityLimit()
         speedFramedropDecoderState.value = app.sessionStore.isSpeedFramedropDecoderEnabled()
         speedDisplayDesyncState.value = app.sessionStore.isSpeedDisplayDesyncEnabled()
@@ -437,6 +442,7 @@ class PlayerActivity : ComponentActivity() {
                     onSelectAspectMode = { mode ->
                         aspectModeState.value = mode
                         app.sessionStore.setVideoAspectModeId(mode.id)
+                        updatePipParams()
                     },
                     onToggleDiagnostics = { enabled ->
                         showDiagnosticsState.value = enabled
@@ -1851,22 +1857,39 @@ class PlayerActivity : ComponentActivity() {
             } else {
                 aspectMode
             }
+            LaunchedEffect(isInPipMode, effectiveAspectMode) {
+                controller.setMiniWindowFillPanscan(isInPipMode && effectiveAspectMode == VideoAspectMode.FILL)
+            }
             val surfaceSize = remember(
+                isInPipMode,
                 effectiveAspectMode,
                 containerWidthPx,
                 containerHeightPx,
                 state.videoWidth,
                 state.videoHeight,
                 state.videoAspect,
+                lastFullscreenAspect,
             ) {
-                VideoAspectCalculator.computeSurfaceSize(
-                    mode = effectiveAspectMode,
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    videoWidth = state.videoWidth,
-                    videoHeight = state.videoHeight,
-                    videoAspect = state.videoAspect,
-                )
+                if (isInPipMode) {
+                    VideoAspectCalculator.computeMiniWindowSurfaceSize(
+                        mode = effectiveAspectMode,
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        videoWidth = state.videoWidth,
+                        videoHeight = state.videoHeight,
+                        videoAspect = state.videoAspect,
+                        fullscreenAspect = lastFullscreenAspect,
+                    )
+                } else {
+                    VideoAspectCalculator.computeSurfaceSize(
+                        mode = effectiveAspectMode,
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        videoWidth = state.videoWidth,
+                        videoHeight = state.videoHeight,
+                        videoAspect = state.videoAspect,
+                    )
+                }
             }
             val surfaceWidthDp = with(density) { surfaceSize.widthPx.toDp() }
             val surfaceHeightDp = with(density) { surfaceSize.heightPx.toDp() }

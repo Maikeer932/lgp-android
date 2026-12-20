@@ -461,6 +461,22 @@ class PlayerController(
         }
     }
 
+    /**
+     * Safety net for PiP / floating window in FILL mode: if an OEM WindowManager clamps the
+     * SurfaceView dimensions to the container bounds, setting panscan=1.0 prevents mpv (gpu VO)
+     * from letterboxing/pillarboxing and revealing corner watermarks.
+     */
+    fun setMiniWindowFillPanscan(enabled: Boolean) {
+        synchronized(lock) {
+            val instance = mpv ?: return
+            if (released) return
+            try {
+                instance.setPropertyString("panscan", if (enabled) "1.0" else "0.0")
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun detachSurface(surface: Surface? = null) {
         synchronized(lock) {
             val instance = mpv ?: return

@@ -199,14 +199,16 @@ class FloatingPlayerService : Service() {
             fullscreenAspect = active.fullscreenAspect,
             fraction = widthFraction,
         )
-        val initialSurfaceSize = VideoAspectCalculator.computeSurfaceSize(
+        val initialSurfaceSize = VideoAspectCalculator.computeMiniWindowSurfaceSize(
             mode = effectiveAspectMode,
             containerWidthPx = winW,
             containerHeightPx = winH,
             videoWidth = state.videoWidth,
             videoHeight = state.videoHeight,
             videoAspect = state.videoAspect,
+            fullscreenAspect = active.fullscreenAspect,
         )
+        active.controller.setMiniWindowFillPanscan(effectiveAspectMode == VideoAspectMode.FILL)
 
         val initX = ((screenW - winW) / 2).coerceAtLeast(dp(8))
         val initY = dp(84).coerceAtMost((screenH - winH - dp(24)).coerceAtLeast(0))
@@ -250,17 +252,18 @@ class FloatingPlayerService : Service() {
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
                     active.controller.attachSurface(holder.surface)
-                    val curLp = layoutParams
+                    val curLp = this@FloatingPlayerService.layoutParams
                     val cw = curLp?.width?.takeIf { it > 0 } ?: winW
                     val ch = curLp?.height?.takeIf { it > 0 } ?: winH
                     val st = active.controller.state.value
-                    val sz = VideoAspectCalculator.computeSurfaceSize(
+                    val sz = VideoAspectCalculator.computeMiniWindowSurfaceSize(
                         mode = PipPolicy.effectiveMiniWindowAspectMode(active.aspectMode),
                         containerWidthPx = cw,
                         containerHeightPx = ch,
                         videoWidth = st.videoWidth,
                         videoHeight = st.videoHeight,
                         videoAspect = st.videoAspect,
+                        fullscreenAspect = active.fullscreenAspect,
                     )
                     active.controller.setSurfaceSize(sz.widthPx, sz.heightPx, holder.surface)
                 }
@@ -674,13 +677,14 @@ class FloatingPlayerService : Service() {
         currentLp.x = cx
         currentLp.y = cy
         videoSurfaceView?.let { sv ->
-            val sz = VideoAspectCalculator.computeSurfaceSize(
+            val sz = VideoAspectCalculator.computeMiniWindowSurfaceSize(
                 mode = effectiveMode,
                 containerWidthPx = newW,
                 containerHeightPx = newH,
                 videoWidth = state.videoWidth,
                 videoHeight = state.videoHeight,
                 videoAspect = state.videoAspect,
+                fullscreenAspect = active.fullscreenAspect,
             )
             sv.layoutParams = FrameLayout.LayoutParams(sz.widthPx, sz.heightPx, Gravity.CENTER)
             active.controller.setSurfaceSize(sz.widthPx, sz.heightPx, sv.holder.surface)
@@ -748,6 +752,7 @@ class FloatingPlayerService : Service() {
         hideControlsJob?.cancel()
         progressReportJob?.cancel()
         FloatingPlayerHolder.stageForReturn(active)
+        active.controller.setMiniWindowFillPanscan(false)
         removeFloatingView()
         active.controller.detachSurface()
         val intent = PlayerActivity.createReturnFromFloatingIntent(
