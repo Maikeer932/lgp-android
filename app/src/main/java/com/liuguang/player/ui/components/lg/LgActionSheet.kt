@@ -99,11 +99,7 @@ fun LgActionSheet(
                     .fillMaxSize()
                     .graphicsLayer { alpha = alphaAnim.value }
                     .background(colors.modalScrim)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
-                    ),
+                    .dismissOnScrimTap(onDismiss),
             )
 
             LgActionSheetContent(

@@ -130,11 +130,7 @@ fun LgContextMenuOverlay(
                 .fillMaxSize()
                 .graphicsLayer { alpha = alphaAnim.value }
                 .background(colors.modalScrim)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss,
-                )
+                .dismissOnScrimTap(onDismiss)
                 .padding(horizontal = LgSpacing.s24),
             contentAlignment = Alignment.Center,
         ) {

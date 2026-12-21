@@ -122,17 +122,15 @@ internal fun LauncherIconSetting(manager: LauncherIcons, current: LauncherIcon?,
     val scope = rememberCoroutineScope()
     val banner = LocalLgBannerState.current
     val colors = LgTheme.colors
-    LgGroupedSection(warmTint = true) {
-        LgGroupedRow(
-            title = "桌面图标",
-            leadingIconRes = R.drawable.ic_lg_home_outline,
-            warmTint = true,
-            trailing = LgRowTrailing.Chevron(current?.name),
-            showDivider = false,
-            onClick = { visible = true },
-        )
-    }
-    LgBottomSheet(visible = visible, title = "桌面图标", onDismiss = { if (!busy) visible = false }) {
+    LgGroupedRow(
+        title = "应用图标",
+        leadingIconRes = R.drawable.ic_lg_home_outline,
+        warmTint = true,
+        trailing = LgRowTrailing.Chevron(current?.name),
+        showDivider = true,
+        onClick = { visible = true },
+    )
+    LgBottomSheet(visible = visible, title = "应用图标", onDismiss = { if (!busy) visible = false }) {
         Text(
             text = when {
                 busy -> "正在更换图标…"

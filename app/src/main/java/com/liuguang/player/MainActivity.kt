@@ -697,6 +697,7 @@ private fun AppNavHost(
             }
             composable("settings") {
                 SettingsScreen(
+                    onLoginGallery = { navController.navigate("login") },
                     sessionStore = app.sessionStore,
                     requestCounter = app.requestCounter,
                     homeCacheStore = app.homeCacheStore,

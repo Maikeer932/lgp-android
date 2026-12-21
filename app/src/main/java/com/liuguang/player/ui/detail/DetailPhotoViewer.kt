@@ -7,7 +7,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -50,7 +49,7 @@ data class DetailStillUi(
 )
 
 /**
- * 0.2.1.3 剧照全屏查看器（最多 7 张之间左右滑、双指缩放、下滑关闭，加载 maxWidth=1920）。
+ * 0.2.1.3 剧照全屏查看器（最多 7 张之间左右滑、双指缩放，加载 maxWidth=1920）。
  */
 @Composable
 fun DetailPhotoViewerDialog(
@@ -87,36 +86,16 @@ fun DetailPhotoViewerContent(
     var currentScale by remember(pagerState.currentPage) { mutableFloatStateOf(1f) }
     var offsetX by remember(pagerState.currentPage) { mutableFloatStateOf(0f) }
     var offsetY by remember(pagerState.currentPage) { mutableFloatStateOf(0f) }
-    var dragDismissOffsetY by remember { mutableFloatStateOf(0f) }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = (1f - (dragDismissOffsetY / 600f).coerceIn(0f, 0.6f))))
-            .pointerInput(currentScale) {
-                if (currentScale <= 1.02f) {
-                    detectVerticalDragGestures(
-                        onDragEnd = {
-                            if (dragDismissOffsetY > 140f) {
-                                onDismiss()
-                            } else {
-                                dragDismissOffsetY = 0f
-                            }
-                        },
-                        onDragCancel = { dragDismissOffsetY = 0f },
-                        onVerticalDrag = { _, dragAmount ->
-                            dragDismissOffsetY = (dragDismissOffsetY + dragAmount).coerceAtLeast(0f)
-                        },
-                    )
-                }
-            },
+            .background(Color.Black),
     ) {
         HorizontalPager(
             state = pagerState,
             userScrollEnabled = currentScale <= 1.02f,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { translationY = dragDismissOffsetY },
+            modifier = Modifier.fillMaxSize(),
         ) { page ->
             val still = stills[page]
             Box(

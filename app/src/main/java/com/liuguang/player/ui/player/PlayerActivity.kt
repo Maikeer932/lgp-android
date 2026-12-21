@@ -1239,6 +1239,7 @@ class PlayerActivity : ComponentActivity() {
             )
         }
         if (playingReportedForCurrentStart || currentMediaSourceId.isBlank()) return
+        app.sessionStore.getActiveServer()?.let { com.liuguang.player.data.ServerActivityStore.watched(this, it) }
         playingReportedForCurrentStart = true
         emitHostState("play")
         val posTicks = TimeTicks.secondsToTicks(playerController.currentPosition())
@@ -2365,7 +2366,7 @@ class PlayerActivity : ComponentActivity() {
             }
 
             // 0.3.1 播放页右上角实时显示当前下载网速（MB/s 或 KB/s）
-            if (!isInPipMode) {
+            if (!isInPipMode && app.sessionStore.isPlaybackSpeedVisible()) {
             run {
                 val bps = liveNetSpeedBytesPerSec.coerceAtLeast(0.0)
                 val netLabel = when {
@@ -2914,7 +2915,7 @@ class PlayerActivity : ComponentActivity() {
             appendLine("丢帧: 渲染=${diag.frameDropCount}  解码=${diag.decoderFrameDropCount}")
             appendLine(
                 "缓冲: ${String.format(Locale.US, "%.1f", diag.cacheDurationSec)}s  " +
-                    "网速: ${String.format(Locale.US, "%.2f", speedMb)} MB/s",
+                    (if (app.sessionStore.isPlaybackSpeedVisible()) "网速: ${String.format(Locale.US, "%.2f", speedMb)} MB/s" else ""),
             )
             appendLine(
                 "内存: PSS ${String.format(Locale.US, "%.1f", diag.pssMb)}MB  " +

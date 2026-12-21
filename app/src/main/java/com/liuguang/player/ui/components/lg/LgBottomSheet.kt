@@ -6,7 +6,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -50,6 +56,31 @@ import com.liuguang.player.ui.theme.LgSpacing
 import com.liuguang.player.ui.theme.LgTheme
 import com.liuguang.player.ui.theme.rememberDecorativeMotionEnabled
 import kotlinx.coroutines.launch
+
+// A drag may end inside the full-screen scrim. Only an unconsumed tap dismisses it.
+@Composable
+internal fun Modifier.dismissOnScrimTap(onDismiss: () -> Unit): Modifier {
+    val action = rememberUpdatedState(onDismiss)
+    return this
+        .semantics { onClick(label = "关闭") { action.value(); true } }
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (down.isConsumed) return@awaitEachGesture
+                while (true) {
+                    val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                    if (change.id != down.id || change.isConsumed ||
+                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                    ) break
+                    if (!change.pressed) {
+                        change.consume()
+                        action.value()
+                        break
+                    }
+                }
+            }
+        }
+}
 
 enum class LgSheetDetent {
     Half,
@@ -128,11 +159,7 @@ fun LgBottomSheet(
                     .fillMaxSize()
                     .graphicsLayer { alpha = progress.value }
                     .background(colors.modalScrim)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = ::dismissWithAnimation,
-                    ),
+                    .dismissOnScrimTap(::dismissWithAnimation),
             )
 
             // 居中深玻璃弹窗卡片

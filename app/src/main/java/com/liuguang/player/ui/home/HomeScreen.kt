@@ -361,7 +361,7 @@ fun HomeScreen(
             val updated = ServerRouteSelector.probeAndSelectFastest(server) { routeUrl ->
                 apiClient.probeRouteLatencyMs(routeUrl)
             }
-            sessionStore.upsertServer(updated, setActive = false)
+            sessionStore.updateServer(server.id) { current -> if (current == server) updated else current }
         }
 
         if (!isForced && !isSilent) {

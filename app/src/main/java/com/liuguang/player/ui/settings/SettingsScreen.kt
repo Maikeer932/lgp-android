@@ -1,5 +1,8 @@
 package com.liuguang.player.ui.settings
 import com.liuguang.player.ui.theme.LgType
+import com.liuguang.player.data.ServerActivityStore
+import com.liuguang.player.data.ServerProfile
+import com.liuguang.player.ui.server.ServerSwitcherSheet
 
 import android.content.Context
 import androidx.compose.animation.core.Animatable
@@ -115,6 +118,7 @@ fun SettingsScreen(
     updateManager: AppUpdateManager,
     recreateCount: Int = 0,
     onManageServers: () -> Unit,
+    onLoginGallery: () -> Unit,
     onAddOtherServer: () -> Unit,
     onOpenSearch: () -> Unit = {},
     onBack: (() -> Unit)? = null,
@@ -150,7 +154,10 @@ fun SettingsScreen(
     var showDecodeSheet by remember { mutableStateOf(false) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
-    var showRouteSheet by remember { mutableStateOf(false) }
+    var showServers by remember { mutableStateOf(false) }
+    var showSpeed by remember { mutableStateOf(sessionStore.isPlaybackSpeedVisible()) }
+    var useProxy by remember { mutableStateOf(sessionStore.isLocalProxyEnabled()) }
+    var showRouteSheet by remember(activeServerId) { mutableStateOf(false) }
     var showCacheSheet by remember { mutableStateOf(false) }
     var showDiagnosticsSheet by remember { mutableStateOf(false) }
 
@@ -227,17 +234,18 @@ fun SettingsScreen(
     val speedLabel = LONG_PRESS_SPEED_OPTIONS.firstOrNull { it.first == longPressSpeed }?.second ?: "2.0×"
 
     val totalCacheBytes = imageCacheBytes + resumeCacheBytes + homeCacheBytes
-    val serverStatusLine = activeServer?.let { srv ->
-        val routeText = if (srv.isGallery) "主线路已连接" else {
-            srv.activeUrlLatencyMs?.let { "已连接 · $it ms" } ?: "已连接"
-        }
-        "${srv.displayName} · $routeText"
-    } ?: "未连接服务器"
-
+    LaunchedEffect(activeServerId, activeServer?.userId) {
+        ServerActivityStore.refresh(context, listOfNotNull(activeServer))
+    }
+    val serverStatusLine = activeServer?.let { ServerActivityStore.subtitle(context, it) } ?: "点击添加服务器"
     val routeSummary = activeServer?.let { srv ->
-        val mode = if (srv.lockedUrlIndex != null) "手动" else "自动"
-        srv.activeUrlLatencyMs?.let { "$mode · $it ms" } ?: mode
-    } ?: "自动"
+        val idx = srv.lockedUrlIndex ?: srv.activeUrlIndex
+        when {
+            srv.isGallery -> if (ServerProfile.isGalleryLine2Url(srv.activeUrl)) "流光白线" else "主线路"
+            srv.urls.size > 1 && srv.lockedUrlIndex == null -> "自动"
+            else -> "线路 ${idx + 1}"
+        }
+    } ?: "未连接"
 
     val updateSummary = when {
         !hasGalleryAccount -> "需登录画廊"
@@ -253,7 +261,8 @@ fun SettingsScreen(
     var playerMaxCacheMobileMb by remember { mutableIntStateOf(sessionStore.getPlayerMaxCacheMobileMb()) }
     var showPlayerMaxCacheSheet by remember { mutableStateOf(false) }
     val playerMaxCacheSummary = if (playerMaxCacheEnabled) {
-        "Wi‑Fi ${SessionStore.formatPlayerCacheMb(playerMaxCacheWifiMb)} / 移动 ${SessionStore.formatPlayerCacheMb(playerMaxCacheMobileMb)}"
+        if (playerMaxCacheWifiMb == playerMaxCacheMobileMb) SessionStore.formatPlayerCacheMb(playerMaxCacheWifiMb)
+        else "已开启"
     } else {
         "已禁用"
     }
@@ -279,13 +288,27 @@ fun SettingsScreen(
             versionName = BuildConfig.VERSION_NAME,
             scrollToTopTrigger = scrollToTopTrigger,
             serverStatusLine = serverStatusLine,
+            serverName = activeServer?.displayName ?: "未连接服务器",
+            serverIcon = activeServer?.iconUrl,
+            isGallery = activeServer?.isGallery == true,
+            onSwitchServer = { showServers = true },
+            showSpeed = showSpeed,
+            onSpeedVisibility = { visible ->
+                sessionStore.setPlaybackSpeedVisible(visible)
+                showSpeed = visible
+            },
+            useProxy = useProxy,
+            onProxyChange = { enabled ->
+                sessionStore.setLocalProxyEnabled(enabled)
+                useProxy = enabled
+            },
             libraryCountLine = libraryCountLine,
             decodeModeText = decodeLabel,
             subtitlePrefText = subtitleLabel,
             longPressSpeedText = speedLabel,
             doubleTapSeekText = "${doubleTapSeekSec} 秒",
             playerMaxCacheText = playerMaxCacheSummary,
-            serverCountText = "${servers.size} 台",
+            serverCountText = "${servers.size} 个",
             serverOnline = activeServer != null,
             routeSummaryText = routeSummary,
             cacheSummaryText = formatBytes(totalCacheBytes),
@@ -358,7 +381,7 @@ fun SettingsScreen(
         LgBottomSheet(
             visible = true,
             onDismiss = { showDecodeSheet = false },
-            title = "解码方式",
+            title = "视频解码",
             initialDetent = LgSheetDetent.Half,
         ) {
             Column(
@@ -397,7 +420,7 @@ fun SettingsScreen(
         LgBottomSheet(
             visible = true,
             onDismiss = { showSubtitleSheet = false },
-            title = "字幕",
+            title = "字幕偏好",
             initialDetent = LgSheetDetent.Half,
         ) {
             Column(
@@ -488,7 +511,7 @@ fun SettingsScreen(
         LgBottomSheet(
             visible = true,
             onDismiss = { showPlayerMaxCacheSheet = false },
-            title = "播放器最大缓存",
+            title = "播放缓存上限",
             initialDetent = LgSheetDetent.Half,
         ) {
             PlayerMaxCacheSheetContent(
@@ -512,29 +535,42 @@ fun SettingsScreen(
     }
 
     // 线路选择弹层（支持画廊主线路/白线一键切换，画廊线路不可删改地址）
+    if (showServers) {
+        ServerSwitcherSheet(
+            servers = servers,
+            activeServerId = activeServer?.id,
+            onDismiss = { showServers = false },
+            onSelectServer = { sessionStore.setActiveServer(it) },
+            onLoginGallery = onLoginGallery,
+            onAddOtherServer = onAddOtherServer,
+            onManageServers = onManageServers,
+        )
+    }
+
     if (showRouteSheet) {
         val srv = activeServer
         LgBottomSheet(
             visible = true,
             onDismiss = { showRouteSheet = false },
-            title = "线路",
+            title = "播放线路",
             initialDetent = LgSheetDetent.Half,
         ) {
             if (srv == null) {
                 Text("请先添加服务器", color = colors.label2, modifier = Modifier.padding(16.dp))
             } else {
+                Text(srv.displayName, color = colors.label2, modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
                 val routeItems = srv.urls.mapIndexed { idx, url ->
                     val name = if (srv.isGallery) {
-                        com.liuguang.player.data.ServerProfile.galleryRouteDisplayName(url)
+                        if (ServerProfile.isGalleryLine2Url(url)) "流光白线" else "主线路"
                     } else {
-                        url
+                        "线路 ${idx + 1} · ${ServerProfile.extractHost(url)}"
                     }
                     val lat = srv.lastMeasuredLatencyMs[url.trimEnd('/')]
                     RouteOptionUi(
                         index = idx,
                         label = name,
                         latencyText = lat?.let { "$it ms" }.orEmpty(),
-                        isSelected = idx == (srv.lockedUrlIndex ?: srv.activeUrlIndex),
+                        isSelected = idx == (srv.lockedUrlIndex ?: srv.activeUrlIndex) && (srv.isGallery || srv.urls.size == 1 || srv.lockedUrlIndex != null),
                     )
                 }
                 RoutePickerSheetContent(
@@ -542,15 +578,30 @@ fun SettingsScreen(
                     autoSelected = srv.lockedUrlIndex == null && !srv.isGallery,
                     routes = routeItems,
                     onSelectAuto = {
-                        sessionStore.updateServer(srv.id) { it.copy(lockedUrlIndex = null) }
+                        sessionStore.updateServer(srv.id) { current ->
+                            val best = current.urls.indices.minByOrNull { index ->
+                                current.lastMeasuredLatencyMs[current.urls[index].trimEnd('/')] ?: Long.MAX_VALUE
+                            }?.takeIf { current.lastMeasuredLatencyMs.containsKey(current.urls[it].trimEnd('/')) }
+                            current.copy(lockedUrlIndex = null, activeUrlIndex = best ?: current.activeUrlIndex, lastLatencyCheckMs = 0)
+                        }
                         showRouteSheet = false
                     },
                     onSelectRoute = { idx ->
                         sessionStore.updateServer(srv.id) {
-                            it.copy(activeUrlIndex = idx, lockedUrlIndex = idx)
+                            if (it.urls.getOrNull(idx) == srv.urls[idx]) it.copy(activeUrlIndex = idx, lockedUrlIndex = idx)
+                            else it
                         }
                         showRouteSheet = false
                     },
+                )
+                Text(
+                    when {
+                        srv.isGallery -> "仅对当前服务器生效。流光白线仅对已获授权的账号开放。"
+                        srv.urls.size < 2 -> "可在服务器管理中为此服务器添加备用线路。"
+                        else -> "仅对当前服务器生效。手动选择后将固定使用该线路。"
+                    },
+                    color = colors.label2, style = LgTheme.type.footnote,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
                 )
             }
         }
@@ -609,7 +660,7 @@ fun SettingsScreen(
         LgBottomSheet(
             visible = true,
             onDismiss = { showDiagnosticsSheet = false },
-            title = "诊断信息",
+            title = "运行诊断",
             initialDetent = LgSheetDetent.Full,
         ) {
             Column(
@@ -738,21 +789,23 @@ fun buildSettingsGroups(
     playerMaxCacheText: String = "已禁用",
     onClickPlayerMaxCache: () -> Unit = {},
 ): List<Pair<String, List<SettingsRowEntry>>> = listOf(
-    "播放" to listOf(
-        SettingsRowEntry("解码方式", R.drawable.ic_lg_set_play, decodeModeText, onClick = onClickDecode),
+    "服务器与网络" to listOf(
+        SettingsRowEntry("服务器管理", R.drawable.ic_lg_set_server, serverCountText, showOnlineDot = serverOnline, onClick = onClickServers),
+        SettingsRowEntry("播放线路", R.drawable.ic_lg_set_line, routeSummaryText, onClick = onClickRoute),
+    ),
+    "播放与手势" to listOf(
+        SettingsRowEntry("视频解码", R.drawable.ic_lg_set_play, decodeModeText, onClick = onClickDecode),
         SettingsRowEntry("字幕偏好", R.drawable.ic_lg_set_sub, subtitlePrefText, onClick = onClickSubtitle),
         SettingsRowEntry("长按倍速", R.drawable.ic_lg_set_speed, longPressSpeedText, onClick = onClickSpeed),
-        SettingsRowEntry("双击步长", R.drawable.ic_lg_set_speed, doubleTapSeekText, onClick = onClickDoubleTapSeek),
-        SettingsRowEntry("最大缓存", R.drawable.ic_lg_set_cache, playerMaxCacheText, onClick = onClickPlayerMaxCache),
+        SettingsRowEntry("双击快进 / 快退", R.drawable.ic_lg_set_speed, doubleTapSeekText, onClick = onClickDoubleTapSeek),
+        SettingsRowEntry("播放缓存上限", R.drawable.ic_lg_set_cache, playerMaxCacheText, onClick = onClickPlayerMaxCache),
     ),
-    "服务器与线路" to listOf(
-        SettingsRowEntry("服务管理", R.drawable.ic_lg_set_server, serverCountText, showOnlineDot = serverOnline, onClick = onClickServers),
-        SettingsRowEntry("线路选择", R.drawable.ic_lg_set_line, routeSummaryText, onClick = onClickRoute),
-    ),
-    "存储与支持" to listOf(
+    "外观与存储" to listOf(
         SettingsRowEntry("缓存管理", R.drawable.ic_lg_set_cache, cacheSummaryText, onClick = onClickCache),
+    ),
+    "支持与关于" to listOf(
         SettingsRowEntry("检查更新", R.drawable.ic_lg_refresh, updateSummaryText, onClick = onClickUpdate),
-        SettingsRowEntry("诊断信息", R.drawable.ic_lg_set_pulse, "", onClick = onClickDiagnostics),
+        SettingsRowEntry("运行诊断", R.drawable.ic_lg_set_pulse, "", onClick = onClickDiagnostics),
     ),
 )
 
@@ -764,6 +817,14 @@ fun SettingsScreenContent(
     versionName: String,
     scrollToTopTrigger: Int = 0,
     serverStatusLine: String,
+    serverName: String = "流光画廊",
+    serverIcon: String? = null,
+    isGallery: Boolean = true,
+    onSwitchServer: () -> Unit = {},
+    showSpeed: Boolean = true,
+    onSpeedVisibility: (Boolean) -> Unit = {},
+    useProxy: Boolean = true,
+    onProxyChange: (Boolean) -> Unit = {},
     libraryCountLine: String = "",
     decodeModeText: String = "硬解+",
     subtitlePrefText: String = "优先中文",
@@ -793,41 +854,28 @@ fun SettingsScreenContent(
     val app = LocalContext.current.applicationContext
     val iconManager = remember(app) { LauncherIcons(app) }
     var activeIcon by remember(iconManager) { mutableStateOf(iconManager.current()) }
-    val groups = remember(
-        decodeModeText,
-        subtitlePrefText,
-        longPressSpeedText,
-        doubleTapSeekText,
-        playerMaxCacheText,
-        serverCountText,
-        serverOnline,
-        routeSummaryText,
-        cacheSummaryText,
-        updateSummaryText,
-    ) {
-        buildSettingsGroups(
-            decodeModeText = decodeModeText,
-            subtitlePrefText = subtitlePrefText,
-            longPressSpeedText = longPressSpeedText,
-            doubleTapSeekText = doubleTapSeekText,
-            playerMaxCacheText = playerMaxCacheText,
-            serverCountText = serverCountText,
-            serverOnline = serverOnline,
-            routeSummaryText = routeSummaryText,
-            cacheSummaryText = cacheSummaryText,
-            updateSummaryText = updateSummaryText,
-            onClickDecode = onClickDecode,
-            onClickSubtitle = onClickSubtitle,
-            onClickSpeed = onClickSpeed,
-            onClickDoubleTapSeek = onClickDoubleTapSeek,
-            onClickPlayerMaxCache = onClickPlayerMaxCache,
-            onClickServers = onClickServers,
-            onClickRoute = onClickRoute,
-            onClickCache = onClickCache,
-            onClickUpdate = onClickUpdate,
-            onClickDiagnostics = onClickDiagnostics,
-        )
-    }
+    val groups = buildSettingsGroups(
+        decodeModeText = decodeModeText,
+        subtitlePrefText = subtitlePrefText,
+        longPressSpeedText = longPressSpeedText,
+        doubleTapSeekText = doubleTapSeekText,
+        playerMaxCacheText = playerMaxCacheText,
+        serverCountText = serverCountText,
+        serverOnline = serverOnline,
+        routeSummaryText = routeSummaryText,
+        cacheSummaryText = cacheSummaryText,
+        updateSummaryText = updateSummaryText,
+        onClickDecode = onClickDecode,
+        onClickSubtitle = onClickSubtitle,
+        onClickSpeed = onClickSpeed,
+        onClickDoubleTapSeek = onClickDoubleTapSeek,
+        onClickPlayerMaxCache = onClickPlayerMaxCache,
+        onClickServers = onClickServers,
+        onClickRoute = onClickRoute,
+        onClickCache = onClickCache,
+        onClickUpdate = onClickUpdate,
+        onClickDiagnostics = onClickDiagnostics,
+    )
 
     val scrollState = rememberScrollState()
     var lastHandledTopTick by remember { mutableIntStateOf(scrollToTopTrigger) }
@@ -847,6 +895,12 @@ fun SettingsScreenContent(
             .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 128.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("设置", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = colors.warmLabel,
+                modifier = Modifier.weight(1f).padding(start = 6.dp))
+            LgGlassCircleButton(iconRes = R.drawable.ic_lg_search, contentDescription = "搜索",
+                onClick = onOpenSearch, size = 44.dp, iconSize = 21.dp, iconTint = colors.warmLabel)
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -860,69 +914,41 @@ fun SettingsScreenContent(
                     shadowElevation = 10.dp,
                     fallbackFillColor = LgGlassFallbackCardFill,
                 )
+                .clip(RoundedCornerShape(28.dp)).clickable(onClick = onSwitchServer)
                 .padding(start = 14.dp, top = 12.dp, end = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Image(
-                painter = painterResource(id = activeIcon?.preview ?: R.drawable.ic_lg_brand_icon),
-                contentDescription = "LGplayer 图标",
-                modifier = Modifier.size(46.dp).clip(RoundedCornerShape(11.dp)),
-            )
+            val badge = Modifier.size(46.dp).clip(RoundedCornerShape(12.dp))
+            if (!serverIcon.isNullOrBlank()) {
+                coil.compose.AsyncImage(model = serverIcon, contentDescription = null, modifier = badge)
+            } else if (isGallery) {
+                Image(
+                    painter = painterResource(id = activeIcon?.preview ?: R.drawable.ic_lg_brand_icon),
+                    contentDescription = null, modifier = badge,
+                )
+            } else {
+                Box(badge.background(colors.otherServerAvatar), contentAlignment = Alignment.Center) {
+                    Text(serverName.take(1), fontWeight = FontWeight.Bold, color = Color.White)
+                }
+            }
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "LGplayer",
-                        fontSize = LgType.title2.fontSize,
-                        lineHeight = LgType.title2.lineHeight,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = LgType.tightLetterSpacing,
-                        color = colors.warmLabel,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color.White.copy(alpha = 0.14f))
-                            .clickable(onClick = onTapVersion)
-                            .padding(horizontal = 7.dp, vertical = 1.dp),
-                    ) {
-                        Text(
-                            text = versionName,
-                            fontSize = LgType.caption2.fontSize,
-                            lineHeight = LgType.caption1.lineHeight,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = LgType.badgeLetterSpacing,
-                            color = colors.warmLabel,
-                            style = LgTheme.type.caption2.tabularNums(),
-                        )
-                    }
-                }
+                Text(serverName, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.warmLabel,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     text = serverStatusLine,
                     fontSize = LgType.footnote.fontSize,
                     lineHeight = LgType.footnote.lineHeight,
                     color = colors.warmLabel.copy(alpha = 0.70f),
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            LgGlassCircleButton(
-                iconRes = R.drawable.ic_lg_search,
-                contentDescription = "搜索",
-                onClick = onOpenSearch,
-                size = 48.dp,
-                iconSize = 21.dp,
-                iconTint = Color.White,
-            )
+            Text("⇄", color = colors.warmLabel, fontSize = 24.sp)
         }
-
-        LauncherIconSetting(iconManager, activeIcon) { activeIcon = it }
 
         groups.forEach { (header, rows) ->
             LgGroupedSection(
@@ -930,17 +956,34 @@ fun SettingsScreenContent(
                 warmTint = true,
                 modifier = Modifier.padding(top = 8.dp),
             ) {
+                if (header == "外观与存储") {
+                    LauncherIconSetting(iconManager, activeIcon) { activeIcon = it }
+                }
                 rows.forEachIndexed { idx, row ->
                     LgGroupedRow(
                         title = row.title,
                         leadingIconRes = row.iconRes,
                         warmTint = true,
-                        trailing = LgRowTrailing.Chevron(
-                            value = null,
-                            showOnlineDot = false,
-                        ),
-                        showDivider = idx < rows.lastIndex,
+                        trailing = LgRowTrailing.Chevron(value = row.value.ifBlank { null }),
+                        showDivider = idx < rows.lastIndex || header != "外观与存储",
                         onClick = row.onClick,
+                    )
+                }
+                when (header) {
+                    "服务器与网络" -> LgGroupedRow(
+                        title = "本地播放代理", leadingIconRes = R.drawable.ic_lg_set_line,
+                        trailing = LgRowTrailing.Toggle(useProxy, onProxyChange),
+                        warmTint = true, showDivider = false, onClick = { onProxyChange(!useProxy) },
+                    )
+                    "播放与手势" -> LgGroupedRow(
+                        title = "显示播放网速", leadingIconRes = R.drawable.ic_lg_set_pulse,
+                        trailing = LgRowTrailing.Toggle(showSpeed, onSpeedVisibility),
+                        warmTint = true, showDivider = false, onClick = { onSpeedVisibility(!showSpeed) },
+                    )
+                    "支持与关于" -> LgGroupedRow(
+                        title = "应用版本", leadingIconRes = R.drawable.ic_lg_brand_icon,
+                        trailing = LgRowTrailing.Value(versionName),
+                        warmTint = true, showDivider = false, onClick = onTapVersion,
                     )
                 }
             }
@@ -1027,7 +1070,7 @@ private fun PlayerMaxCacheSheetContent(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
-                        text = "启用播放器最大缓存",
+                        text = "启用播放缓存上限",
                         style = LgTheme.type.body,
                         color = colors.label,
                         fontWeight = FontWeight.Medium,

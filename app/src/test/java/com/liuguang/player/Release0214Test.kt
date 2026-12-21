@@ -194,16 +194,18 @@ class Release0214Test {
                     SettingsScreenContent(
                         versionName = BuildConfig.VERSION_NAME,
                         serverStatusLine = "流光画廊 · 主线路已连接",
-                        onClickDecode = { clicked.add("解码方式") },
+                        onSpeedVisibility = { visible -> if (!visible) clicked.add("显示播放网速") },
+                        onProxyChange = { enabled -> if (!enabled) clicked.add("本地播放代理") },
+                        onClickDecode = { clicked.add("视频解码") },
                         onClickSubtitle = { clicked.add("字幕偏好") },
                         onClickSpeed = { clicked.add("长按倍速") },
-                        onClickDoubleTapSeek = { clicked.add("双击步长") },
-                        onClickPlayerMaxCache = { clicked.add("最大缓存") },
-                        onClickServers = { clicked.add("服务管理") },
-                        onClickRoute = { clicked.add("线路选择") },
+                        onClickDoubleTapSeek = { clicked.add("双击快进 / 快退") },
+                        onClickPlayerMaxCache = { clicked.add("播放缓存上限") },
+                        onClickServers = { clicked.add("服务器管理") },
+                        onClickRoute = { clicked.add("播放线路") },
                         onClickCache = { clicked.add("缓存管理") },
                         onClickUpdate = { clicked.add("检查更新") },
-                        onClickDiagnostics = { clicked.add("诊断信息") },
+                        onClickDiagnostics = { clicked.add("运行诊断") },
                     )
                 }
             }
@@ -211,16 +213,18 @@ class Release0214Test {
             composeRule.waitForIdle()
 
             val expectedRows = listOf(
-                "解码方式",
+                "视频解码",
                 "字幕偏好",
                 "长按倍速",
-                "双击步长",
-                "最大缓存",
-                "服务管理",
-                "线路选择",
+                "双击快进 / 快退",
+                "播放缓存上限",
+                "服务器管理",
+                "播放线路",
+                "显示播放网速",
+                "本地播放代理",
                 "缓存管理",
                 "检查更新",
-                "诊断信息",
+                "运行诊断",
             )
             expectedRows.forEach { label ->
                 composeRule.onNodeWithText(label).performScrollTo().performClick()

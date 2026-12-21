@@ -278,6 +278,12 @@ class SessionStore(context: Context) {
 
     // --- Global UI / player preferences ---
 
+    fun isPlaybackSpeedVisible(): Boolean = prefs.getBoolean(KEY_SHOW_PLAYBACK_SPEED, true)
+
+    fun setPlaybackSpeedVisible(visible: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_PLAYBACK_SPEED, visible).apply()
+    }
+
     fun isLocalProxyEnabled(): Boolean =
         prefs.getBoolean(KEY_LOCAL_PROXY_ENABLED, true)
 
@@ -442,6 +448,7 @@ class SessionStore(context: Context) {
         private const val KEY_DECODE_AUTO_FALLBACK_REASON = "decode_auto_fallback_reason"
         private const val KEY_LAST_FAILED_HW_EMBED_ITEM = "last_failed_hw_embed_item"
         private const val KEY_FALLBACK_MIGRATED_015 = "fallback_migrated_015"
+        private const val KEY_SHOW_PLAYBACK_SPEED = "show_playback_speed"
         private const val KEY_LOCAL_PROXY_ENABLED = "local_proxy_enabled"
         private const val KEY_DIAGNOSTICS_ENABLED = "diagnostics_enabled"
         private const val KEY_VIDEO_ASPECT_MODE = "video_aspect_mode"

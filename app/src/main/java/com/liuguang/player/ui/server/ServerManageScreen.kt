@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import com.liuguang.player.data.ServerActivityStore
 import androidx.compose.ui.text.style.TextAlign
 import coil.compose.AsyncImage
 import com.liuguang.player.data.ServerIconItem
@@ -127,26 +128,19 @@ fun ServerSwitcherSheet(
     onAddOtherServer: () -> Unit,
     onManageServers: () -> Unit,
 ) {
-    val items = remember(servers, activeServerId) {
-        servers.map { srv ->
-            val sub = if (srv.isGallery) {
-                if (srv.activeUrlLatencyMs != null) "主线路 · ${srv.activeUrlLatencyMs} ms" else "主线路 · 已连接"
-            } else {
-                val count = srv.urls.size.coerceAtLeast(1)
-                val lat = srv.activeUrlLatencyMs
-                if (lat != null) "$count 条线路 · 最快 $lat ms" else "$count 条线路 · 已连接"
-            }
+    val context = LocalContext.current
+    LaunchedEffect(servers) { ServerActivityStore.refresh(context, servers) }
+    val items = servers.map { srv ->
             ServerSheetItemUi(
                 id = srv.id,
                 name = srv.displayName,
-                subtitle = sub,
+                subtitle = ServerActivityStore.subtitle(context, srv),
                 initial = srv.displayName.trim().firstOrNull()?.uppercase() ?: "E",
                 avatarColor = if (srv.isGallery) LgColors.Dark.galleryAvatar else LgColors.Dark.otherServerAvatar,
                 isCurrent = srv.id == activeServerId,
                 iconUrl = srv.iconUrl,
             )
         }
-    }
 
     LgBottomSheet(
         visible = true,
@@ -350,7 +344,7 @@ fun ServerSwitchSheetContent(
                 modifier = Modifier.size(22.dp),
             )
             Text(
-                text = "添加 Emby 服务器",
+                text = "添加服务器",
                 fontSize = LgType.callout.fontSize,
                 lineHeight = LgType.callout.lineHeight,
                 fontWeight = FontWeight.Medium,
@@ -380,42 +374,8 @@ fun ServerManageScreen(
     var editError by remember { mutableStateOf<String?>(null) }
     var addRouteServer by remember { mutableStateOf<ServerProfile?>(null) }
     var newRouteText by remember { mutableStateOf("") }
-    var countsByServerId by remember { mutableStateOf<Map<String, Pair<Int, Int>>>(emptyMap()) }
-
-    // 0.3.6 先从本地缓存秒读每个服务器的电影/剧集总数，再并行拉取最新 /Items/Counts
-    LaunchedEffect(servers) {
-        if (servers.isEmpty()) return@LaunchedEffect
-        val cachedMap = withContext(Dispatchers.IO) {
-            servers.mapNotNull { srv ->
-                val c = homeCacheStore.loadSync(srv.userId, srv.id)
-                if (c != null && (c.movieCount > 0 || c.seriesCount > 0)) {
-                    srv.id to (c.movieCount to c.seriesCount)
-                } else {
-                    null
-                }
-            }.toMap()
-        }
-        if (cachedMap.isNotEmpty()) {
-            countsByServerId = countsByServerId + cachedMap
-        }
-        val client = apiClient ?: return@LaunchedEffect
-        val fresh = coroutineScope {
-            servers.map { srv ->
-                async<Pair<String, Pair<Int, Int>>?> {
-                    val res = runCatching { client.getLibraryItemCountsForServer(srv) }.getOrNull()
-                        ?: return@async null
-                    if (res.movieCount > 0 || res.seriesCount > 0) {
-                        srv.id to (res.movieCount to res.seriesCount)
-                    } else {
-                        null
-                    }
-                }
-            }.awaitAll().filterNotNull().toMap()
-        }
-        if (fresh.isNotEmpty()) {
-            countsByServerId = countsByServerId + fresh
-        }
-    }
+    val activityContext = LocalContext.current
+    LaunchedEffect(servers) { ServerActivityStore.refresh(activityContext, servers) }
 
     Box(
         modifier = Modifier
@@ -497,17 +457,7 @@ fun ServerManageScreen(
             } else {
                 items(servers, key = { it.id }, contentType = { "server_card" }) { srv ->
                     val isActive = srv.id == activeServer?.id
-                    val counts = countsByServerId[srv.id]
-                    val countText = if (counts != null && (counts.first > 0 || counts.second > 0)) {
-                        buildList {
-                            if (counts.first > 0) add("电影 ${String.format(Locale.US, "%,d", counts.first)}")
-                            if (counts.second > 0) add("剧集 ${String.format(Locale.US, "%,d", counts.second)}")
-                        }.joinToString(" · ")
-                    } else {
-                        "加载数量中..."
-                    }
-
-                    // 0.3.6 精简服务器列表项：仅保留图标 + 标题 + 电影/剧集数量 + 使用中标识，点击整行进入详情页
+                    val countText = ServerActivityStore.subtitle(activityContext, srv)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -576,7 +526,7 @@ fun ServerManageScreen(
                                     .padding(horizontal = LgSpacing.s8, vertical = LgSpacing.s4),
                             ) {
                                 Text(
-                                    text = "使用中",
+                                    text = "当前",
                                     color = colors.tint,
                                     style = LgTheme.type.caption1.copy(fontWeight = FontWeight.SemiBold),
                                 )
