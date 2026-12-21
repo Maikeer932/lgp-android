@@ -18,11 +18,48 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
+
+internal data class PlaybackPrefetchKey(
+    val server: String,
+    val baseUrl: String,
+    val userId: String,
+    val itemId: String,
+    private val token: String,
+    val generation: Long,
+) {
+    override fun toString() = "PlaybackPrefetchKey(itemId=$itemId, generation=$generation)"
+}
+
+// One immutable identity owns both the active request and its completed result.
+internal class PlaybackPrefetchSlot(val key: PlaybackPrefetchKey) {
+    private val result = CompletableDeferred<PrefetchedPlaybackEntry?>()
+    @Volatile var entry: PrefetchedPlaybackEntry? = null
+        private set
+    var job: Job? = null
+    val pending get() = result.isActive
+
+    fun publish(value: PrefetchedPlaybackEntry) {
+        entry = value
+        result.complete(value)
+    }
+
+    fun discard() {
+        result.complete(null)
+        job?.cancel()
+    }
+
+    suspend fun awaitFor(request: PlaybackPrefetchKey): PrefetchedPlaybackEntry? {
+        if (key != request) return null
+        val value = entry ?: result.await()
+        return value?.takeIf {
+            PlaybackPrefetchPolicy.canReuse(it, request.userId, request.itemId, request.generation)
+        }
+    }
+}
 
 class PlaybackPrewarmer(
     context: Context,
@@ -36,13 +73,8 @@ class PlaybackPrewarmer(
     private val prerollGuard = ResumePrerollGuard()
     private val playbackGeneration = AtomicLong(0L)
 
-    @Volatile
-    private var prefetchedEntry: PrefetchedPlaybackEntry? = null
-    @Volatile
-    private var inFlightPrefetchKey: String? = null
-    @Volatile
-    private var inFlightPrefetchDeferred: CompletableDeferred<PrefetchedPlaybackEntry?>? = null
-    private var prefetchJob: Job? = null
+    private var slot: PlaybackPrefetchSlot? = null
+    private var prerollController: PlayerController? = null
     private var prerollJob: Job? = null
 
     fun currentPlaybackGeneration(): Long = playbackGeneration.get()
@@ -51,15 +83,19 @@ class PlaybackPrewarmer(
      * Must be called whenever real playback starts on this device (any item, any PlaySession).
      * Invalidates any previously prefetched PlaybackInfo so stale PlaySessions are never reused.
      */
-    fun markPlaybackStarted(): Long {
-        val nextGen = playbackGeneration.incrementAndGet()
-        prefetchedEntry = null
-        return nextGen
+    fun markPlaybackStarted(): Long = synchronized(lock) {
+        invalidatePrefetch()
+        playbackGeneration.incrementAndGet()
     }
 
-    fun invalidatePrefetch() {
-        prefetchedEntry = null
+    fun invalidatePrefetch() = synchronized(lock) {
+        slot?.discard()
+        slot = null
     }
+
+    private fun key(userId: String, itemId: String, token: String) = PlaybackPrefetchKey(
+        apiClient.activeServerId(), apiClient.activeBaseUrl(), userId, itemId, token, playbackGeneration.get(),
+    )
 
     private var warmController: PlayerController? = null
     private var warmControllerMode: DecodeMode? = null
@@ -81,73 +117,57 @@ class PlaybackPrewarmer(
     ) {
         // Gallery-only: NEVER prefetch PlaybackInfo or preroll on other servers
         if (!apiClient.isActiveServerGallery()) return
-        val existing = prefetchedEntry
-        val genNow = playbackGeneration.get()
-        if (
-            PlaybackPrefetchPolicy.canReuse(
-                entry = existing,
-                userId = userId,
-                itemId = itemId,
-                currentPlaybackGeneration = genNow,
-            ) &&
-            existing != null
-        ) {
-            maybeStartVideoPreroll(itemId, existing.info, token, resumePositionTicks, localProxyEnabled)
-            return
-        }
-        val targetKey = "$userId::$itemId"
-        if (inFlightPrefetchKey == targetKey && inFlightPrefetchDeferred?.isActive == true) {
-            return
-        }
-        prefetchJob?.cancel()
-        val deferred = CompletableDeferred<PrefetchedPlaybackEntry?>()
-        inFlightPrefetchKey = targetKey
-        inFlightPrefetchDeferred = deferred
-        prefetchJob = scope.launch {
-            try {
-                val fetchGen = playbackGeneration.get()
-                val info = apiClient.getPlaybackInfo(userId, itemId, PlaybackInfoReason.PREFETCH)
-                val fetchedAt = System.currentTimeMillis()
-                val source = info.mediaSources.firstOrNull()
-                val remoteSubs = if (source != null) {
-                    apiClient.buildExternalSubtitles(itemId, source, token)
-                } else {
-                    emptyList()
+        synchronized(lock) {
+            val identity = key(userId, itemId, token)
+            val previous = slot
+            if (previous != null && previous.key == identity) {
+                val existing = previous.entry
+                if (previous.pending) return
+                if (existing != null && PlaybackPrefetchPolicy.canReuse(existing, userId, itemId, identity.generation)) {
+                    maybeStartVideoPreroll(itemId, existing.info, token, resumePositionTicks, localProxyEnabled)
+                    return
                 }
-                // Only store if no playback started while getPlaybackInfo was in-flight
-                var stored: PrefetchedPlaybackEntry? = null
-                if (playbackGeneration.get() == fetchGen) {
-                    stored = PrefetchedPlaybackEntry(
+            }
+            previous?.discard()
+            val request = PlaybackPrefetchSlot(identity)
+            slot = request
+            request.job = scope.launch {
+                try {
+                    val info = apiClient.getPlaybackInfo(userId, itemId, PlaybackInfoReason.PREFETCH)
+                    val fetchedAt = System.currentTimeMillis()
+                    val source = info.mediaSources.firstOrNull()
+                    val remoteSubs = if (source != null) {
+                        apiClient.buildExternalSubtitles(itemId, source, token)
+                    } else {
+                        emptyList()
+                    }
+                    val stored = PrefetchedPlaybackEntry(
                         itemId = itemId,
                         userId = userId,
                         info = info,
                         fetchedAtMs = fetchedAt,
-                        fetchedGeneration = fetchGen,
+                        fetchedGeneration = identity.generation,
                         localSubtitles = remoteSubs,
                     )
-                    prefetchedEntry = stored
-                }
-                deferred.complete(stored)
-                // 0.2.7 字幕下载与视频首段预热完全并行，不再互相阻塞
-                if (remoteSubs.isNotEmpty()) {
-                    scope.launch {
-                        val downloaded = downloadSubtitlesToCache(itemId, remoteSubs)
-                        val cur = prefetchedEntry
-                        if (cur != null && cur.itemId == itemId && cur.fetchedAtMs == fetchedAt) {
-                            prefetchedEntry = cur.copy(localSubtitles = downloaded)
+                    synchronized(lock) {
+                        if (!isActive || slot !== request || identity != key(userId, itemId, token)) return@launch
+                        request.publish(stored)
+                        if (warmForItemId == itemId) {
+                            maybeStartVideoPreroll(itemId, info, token, resumePositionTicks, localProxyEnabled)
                         }
                     }
-                }
-                if (playbackGeneration.get() == fetchGen) {
-                    maybeStartVideoPreroll(itemId, info, token, resumePositionTicks, localProxyEnabled)
-                }
-            } catch (e: Exception) {
-                deferred.complete(null)
-                Log.d(TAG, "prefetch item_id=$itemId skipped: ${e.javaClass.simpleName}")
-            } finally {
-                if (inFlightPrefetchDeferred === deferred) {
-                    inFlightPrefetchDeferred = null
-                    inFlightPrefetchKey = null
+                    if (remoteSubs.isNotEmpty()) {
+                        val downloaded = downloadSubtitlesToCache(itemId, remoteSubs)
+                        synchronized(lock) {
+                            if (slot === request) request.publish(stored.copy(localSubtitles = downloaded))
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "prefetch item_id=$itemId skipped: ${e.javaClass.simpleName}")
+                } finally {
+                    synchronized(lock) {
+                        if (slot === request && request.pending) invalidatePrefetch()
+                    }
                 }
             }
         }
@@ -191,16 +211,19 @@ class PlaybackPrewarmer(
                 if (ctrl == null || !isActive) return@launch
 
                 val remoteUrl = apiClient.buildStreamUrl(itemId, source, info.playSessionId, token)
-                val proxyUrl = localStreamProxy.registerStream(
-                    itemId = itemId,
-                    upstreamUrl = remoteUrl,
-                    mediaSourceId = source.id,
-                    isPreroll = true,
-                )
-                val targetStartSec = max(0.0, resumeSec - 3.0)
-                val bytesBefore = localStreamProxy.bytesForwardedForItem(itemId)
-
-                ctrl.startPrerollPaused(proxyUrl, targetStartSec)
+                val bytesBefore = synchronized(lock) {
+                    if (!isActive || warmController !== ctrl || warmForItemId != itemId) return@launch
+                    val proxyUrl = localStreamProxy.registerStream(
+                        itemId = itemId,
+                        upstreamUrl = remoteUrl,
+                        mediaSourceId = source.id,
+                        isPreroll = true,
+                    )
+                    val before = localStreamProxy.bytesForwardedForItem(itemId)
+                    ctrl.startPrerollPaused(proxyUrl, max(0.0, resumeSec - 3.0))
+                    prerollController = ctrl
+                    before
+                }
 
                 // Wait for file-loaded then ~4MB forwarded (bounded to 8s max)
                 var loaded = false
@@ -217,47 +240,36 @@ class PlaybackPrewarmer(
                     }
                     delay(150L)
                 }
-                ctrl.stopPlayback()
             } catch (e: Exception) {
                 Log.d(TAG, "preroll item_id=$itemId ended: ${e.javaClass.simpleName}")
             } finally {
-                prerollGuard.release(itemId)
+                synchronized(lock) {
+                    if (prerollJob === coroutineContext[Job]) cancelPrerollLocked()
+                }
             }
         }
     }
 
-    fun cancelPreroll(itemId: String) {
+    private fun cancelPrerollLocked() {
         prerollJob?.cancel()
         prerollJob = null
-        val ctrl = synchronized(lock) {
-            if (warmForItemId == itemId) warmController else null
-        }
-        ctrl?.stopPlayback()
-        prerollGuard.release(itemId)
+        prerollController?.stopPlayback()
+        prerollController = null
+        prerollGuard.currentActiveItemId()?.let(prerollGuard::release)
     }
 
-    fun getPrefetched(userId: String, itemId: String): PrefetchedPlaybackEntry? {
-        val entry = prefetchedEntry ?: return null
-        return if (entry.userId == userId && entry.itemId == itemId) entry else null
-    }
-
-    /**
-     * Returns an already-cached prefetched PlaybackInfo, or waits briefly if a prefetch
-     * for the exact same (userId, itemId) is currently in flight — preventing duplicate
-     * PlaybackInfo requests when the user taps Play immediately after entering DetailScreen.
-     */
+    // Share the original HTTP request and its network timeouts. A cancelled waiter
+    // must not cancel the underlying request or cause a second fetch while it runs.
     suspend fun getOrAwaitPrefetched(
         userId: String,
         itemId: String,
-        timeoutMs: Long = 3_000L,
+        token: String,
     ): PrefetchedPlaybackEntry? {
-        getPrefetched(userId, itemId)?.let { return it }
-        val key = "$userId::$itemId"
-        val deferred = inFlightPrefetchDeferred
-        if (inFlightPrefetchKey == key && deferred != null) {
-            return withTimeoutOrNull(timeoutMs) { deferred.await() }
+        val request = synchronized(lock) { slot } ?: return null
+        val result = request.awaitFor(key(userId, itemId, token)) ?: return null
+        return synchronized(lock) {
+            result.takeIf { request === slot && request.key == key(userId, itemId, token) }
         }
-        return null
     }
 
     suspend fun downloadSubtitlesToCache(
@@ -297,68 +309,68 @@ class PlaybackPrewarmer(
 
     fun warmUpController(itemId: String, mode: DecodeMode) {
         synchronized(lock) {
+            if (warmForItemId == itemId && warmControllerMode == mode && warmupJob?.isActive == true) return
+            if (warmForItemId != itemId || warmControllerMode != mode) cancelPrerollLocked()
             if (warmController != null && warmControllerMode == mode) {
                 warmForItemId = itemId
                 return
             }
             warmController?.release()
             warmController = null
-            warmControllerMode = null
+            warmControllerMode = mode
             warmForItemId = itemId
-        }
-        warmupJob?.cancel()
-        warmupJob = scope.launch(Dispatchers.Default) {
-            val created = PlayerController(appContext, initialDecodeMode = mode)
-            var shouldRelease = false
-            synchronized(lock) {
-                if (warmForItemId == itemId && warmController == null) {
-                    warmController = created
-                    warmControllerMode = mode
-                } else {
-                    shouldRelease = true
+            warmupJob?.cancel()
+            warmupJob = scope.launch(Dispatchers.Default) {
+                val created = PlayerController(appContext, initialDecodeMode = mode)
+                val keep = synchronized(lock) {
+                    if (isActive && warmForItemId == itemId && warmController == null) {
+                        warmController = created
+                        true
+                    } else false
                 }
-            }
-            if (shouldRelease) {
-                created.release()
+                if (!keep) created.release()
             }
         }
     }
 
     fun takeWarmController(itemId: String, mode: DecodeMode): PlayerController? {
-        cancelPreroll(itemId)
         synchronized(lock) {
+            cancelPrerollLocked()
+            warmupJob?.cancel()
             val existing = warmController
-            if (existing != null && warmControllerMode == mode) {
-                warmController = null
-                warmControllerMode = null
-                warmForItemId = null
-                return existing
+            val compatible = warmControllerMode == mode
+            warmController = null
+            warmControllerMode = null
+            warmForItemId = null
+            if (!compatible) {
+                existing?.release()
+                return null
             }
-            return null
+            return existing
         }
     }
 
     fun releaseUnusedWarmController(itemId: String) {
-        cancelPreroll(itemId)
         val toRelease: PlayerController?
         synchronized(lock) {
+            if (slot?.key?.itemId == itemId) invalidatePrefetch()
             if (warmForItemId != itemId) return
+            cancelPrerollLocked()
+            warmupJob?.cancel()
             warmForItemId = null
             toRelease = warmController
             warmController = null
             warmControllerMode = null
         }
-        warmupJob?.cancel()
         toRelease?.release()
     }
 
     fun clearAll() {
-        prefetchJob?.cancel()
-        prerollJob?.cancel()
-        warmupJob?.cancel()
-        prefetchedEntry = null
         val toRelease: PlayerController?
         synchronized(lock) {
+            invalidatePrefetch()
+            cancelPrerollLocked()
+            warmupJob?.cancel()
             warmForItemId = null
             toRelease = warmController
             warmController = null

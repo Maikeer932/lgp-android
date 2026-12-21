@@ -637,6 +637,7 @@ private fun AppNavHost(
                     initialTitle = title,
                     apiClient = app.apiClient,
                     sessionStore = app.sessionStore,
+                    playbackPrewarmer = app.playbackPrewarmer,
                     detailMemoryCache = app.detailMemoryCache,
                     seriesEpisodesMemoryCache = app.seriesEpisodesMemoryCache,
                     itemPreviewCache = app.itemPreviewCache,

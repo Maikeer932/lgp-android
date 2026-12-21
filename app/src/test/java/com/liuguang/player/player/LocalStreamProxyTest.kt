@@ -223,6 +223,57 @@ class LocalStreamProxyTest {
     }
 
     @Test
+    fun playbackKeepsMatchingHeadAndReusesPartialCacheWithoutDuplicateReads() {
+        val dir = Files.createTempDirectory("lg-head-handoff").toFile()
+        val cache = ShortTermRangeCache(dir)
+        val local = LocalStreamProxy(baseClient = client, shortTermRangeCache = cache)
+        try {
+            val url = upstream.url("/v").toString()
+            cache.putBytes("film", "src", 0L, "ABC".toByteArray(), 9L)
+            upstream.enqueue(MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 3-8/9").setBody("DEFGHI")
+                .setHeadersDelay(250, TimeUnit.MILLISECONDS))
+            assertTrue(local.prefetchHeadBytes("film", url, "src", 9L))
+            assertEquals("bytes=3-8", upstream.takeRequest(2, TimeUnit.SECONDS)!!.getHeader("Range"))
+            local.prepareForPlayback("film", "src", url)
+            val player = local.registerStream("film", url, "src")
+            client.newCall(Request.Builder().url(player).header("Range", "bytes=1-8").build()).execute().use {
+                assertEquals(206, it.code)
+                assertEquals("BCDEFGHI", it.body!!.string())
+            }
+            assertEquals(1, upstream.requestCount)
+        } finally {
+            local.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun playbackDropsDifferentUrlEvenWithMatchingItemAndSource() {
+        val dir = Files.createTempDirectory("lg-head-switch").toFile()
+        val local = LocalStreamProxy(baseClient = client, shortTermRangeCache = ShortTermRangeCache(dir))
+        try {
+            upstream.enqueue(MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-2/3").setBody("old")
+                .setHeadersDelay(500, TimeUnit.MILLISECONDS))
+            upstream.enqueue(MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-2/3").setBody("new"))
+            assertTrue(local.prefetchHeadBytes("film", upstream.url("/old").toString(), "src", 3L))
+            assertEquals("/old", upstream.takeRequest(2, TimeUnit.SECONDS)!!.path)
+            val url = upstream.url("/new").toString()
+            local.prepareForPlayback("film", "src", url)
+            val player = local.registerStream("film", url, "src")
+            client.newCall(Request.Builder().url(player).header("Range", "bytes=0-2").build()).execute().use {
+                assertEquals("new", it.body!!.string())
+            }
+            assertEquals("/new", upstream.takeRequest(2, TimeUnit.SECONDS)!!.path)
+        } finally {
+            local.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun realPlaybackJoinsInFlightPrerollWithoutDuplicateUpstreamRequest() {
         val tempDir: File = Files.createTempDirectory("lg-inflight-join-test").toFile()
         val shortTerm = ShortTermRangeCache(tempDir)
@@ -272,6 +323,7 @@ class LocalStreamProxyTest {
             Thread.sleep(150)
 
             // 2. Real playback requests the SAME range while preroll is still in-flight
+            joinedProxy.prepareForPlayback("92251", "ms1", upstream.url("/video.mp4").toString())
             val realUrl = joinedProxy.registerStream(
                 itemId = "92251",
                 upstreamUrl = upstream.url("/video.mp4").toString(),

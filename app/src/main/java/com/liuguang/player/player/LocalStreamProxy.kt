@@ -101,6 +101,7 @@ private class InFlightTransfer(
     val itemId: String,
     val mediaSourceId: String,
     val startOffset: Long,
+    val upstreamUrl: String,
     val stagingFile: File,
     val call: Call,
 ) {
@@ -134,6 +135,10 @@ private class InFlightTransfer(
     var failed: Boolean = false
 
     private var activeConsumers: Int = 1 // starts with the initiating caller
+
+    fun reusableFor(item: String, source: String, url: String): Boolean =
+        itemId == item && mediaSourceId == source && upstreamUrl == url &&
+            !failed && !completed && !call.isCanceled()
 
     fun attachConsumer(): Boolean {
         synchronized(monitor) {
@@ -436,11 +441,13 @@ class LocalStreamProxy(
     ): Boolean {
         val stCache = shortTermRangeCache ?: return false
         if (mediaSourceId.isBlank() || maxBytes <= 0L) return false
-        if (stCache.planRead(itemId, mediaSourceId, 0L, maxBytes - 1L) is ShortTermReadPlan.FullHit) {
-            return false
+        val start = when (val plan = stCache.planRead(itemId, mediaSourceId, 0L, maxBytes - 1L)) {
+            is ShortTermReadPlan.FullHit -> return false
+            is ShortTermReadPlan.PartialHit -> plan.upstreamStart
+            ShortTermReadPlan.Miss -> 0L
         }
         if (inFlightTransfers.any {
-                it.itemId == itemId && it.mediaSourceId == mediaSourceId && !it.failed && it.startOffset == 0L
+                it.reusableFor(itemId, mediaSourceId, upstreamUrl) && it.startOffset == start
             }
         ) {
             return false
@@ -453,7 +460,7 @@ class LocalStreamProxy(
         val transfer = startCoalescedInFlight(
             route = route,
             itemId = itemId,
-            reqStart = 0L,
+            reqStart = start,
             reqEnd = maxBytes - 1L,
             shortTermCache = stCache,
         ) ?: return false
@@ -550,9 +557,19 @@ class LocalStreamProxy(
      * 0.4.18 主动中止残留的上游连接（切集、重开流或重置播放前调用），
      * 防止旧连接继续占带宽或与新会话撞 superseded_playback 403。
      */
-    fun abortActiveUpstreams(itemId: String? = null) {
+    fun abortActiveUpstreams(itemId: String? = null) = cancelUpstreams(itemId, emptySet())
+
+    // Only prerolls use the staging pump. Keep exact matches in BOTH call registries.
+    fun prepareForPlayback(itemId: String, mediaSourceId: String, upstreamUrl: String) {
+        val keep = inFlightTransfers.filter {
+            mediaSourceId.isNotBlank() && it.reusableFor(itemId, mediaSourceId, upstreamUrl)
+        }.mapTo(mutableSetOf()) { it.call }
+        cancelUpstreams(null, keep)
+    }
+
+    private fun cancelUpstreams(itemId: String?, keep: Set<Call>) {
         val toCancel = activeCalls.entries
-            .filter { itemId == null || it.value == itemId }
+            .filter { it.key !in keep && (itemId == null || it.value == itemId) }
             .map { it.key }
         for (call in toCancel) {
             activeCalls.remove(call)
@@ -562,7 +579,7 @@ class LocalStreamProxy(
             }
         }
         for (t in inFlightTransfers) {
-            if (itemId == null || t.itemId == itemId) {
+            if (t.call !in keep && (itemId == null || t.itemId == itemId)) {
                 try {
                     t.call.cancel()
                 } catch (_: Exception) {
@@ -662,12 +679,11 @@ class LocalStreamProxy(
 
     private fun findAndAttachInFlight(
         itemId: String,
-        mediaSourceId: String,
+        route: StreamRoute,
         reqStart: Long,
     ): InFlightTransfer? {
         for (t in inFlightTransfers) {
-            if (t.itemId != itemId || t.mediaSourceId != mediaSourceId) continue
-            if (t.failed) continue
+            if (!t.reusableFor(itemId, route.mediaSourceId, route.upstreamUrl)) continue
             val matches = if (t.headersReady) {
                 t.startOffset <= reqStart && reqStart <= t.startOffset + t.writtenBytes
             } else {
@@ -702,6 +718,7 @@ class LocalStreamProxy(
             itemId = itemId,
             mediaSourceId = route.mediaSourceId,
             startOffset = reqStart,
+            upstreamUrl = route.upstreamUrl,
             stagingFile = stagingFile,
             call = call,
         )
@@ -715,7 +732,7 @@ class LocalStreamProxy(
                 call.execute().use { resp ->
                     lastUpstreamStatusByItem[itemId] = resp.code
                     val startOff = if (resp.code == 206) {
-                        parseContentRangeStart(resp.header("Content-Range")) ?: reqStart
+                        parseContentRangeStart(resp.header("Content-Range")) ?: -1L
                     } else {
                         0L
                     }
@@ -724,6 +741,10 @@ class LocalStreamProxy(
                         resp.header("Content-Length"),
                         startOff,
                     )
+                    if (startOff != reqStart || (resp.code != 200 && resp.code != 206)) {
+                        transfer.markDone(isError = true)
+                        return@use
+                    }
                     transfer.markHeadersReady(
                         code = resp.code,
                         totalLen = totalLen,
@@ -731,10 +752,6 @@ class LocalStreamProxy(
                         et = resp.header("ETag"),
                         lm = resp.header("Last-Modified"),
                     )
-                    if (resp.code != 200 && resp.code != 206) {
-                        transfer.markDone(isError = true)
-                        return@use
-                    }
                     val bodyStream = resp.body?.byteStream()
                     if (bodyStream == null) {
                         transfer.markDone(isError = true)
@@ -773,7 +790,7 @@ class LocalStreamProxy(
                             cursor += n.toLong()
                         }
                     }
-                    if (written > 0L && totalLen > 0L) {
+                    if (written > 0L && totalLen > 0L && !call.isCanceled()) {
                         committed = shortTermCache.commitSegmentFile(
                             itemId = itemId,
                             mediaSourceId = route.mediaSourceId,
@@ -789,7 +806,7 @@ class LocalStreamProxy(
                     transfer.markDone(isError = false)
                 }
             } catch (_: Exception) {
-                if (written > 0L && transfer.totalLength > 0L && !committed) {
+                if (written > 0L && transfer.totalLength > 0L && !committed && !call.isCanceled()) {
                     committed = shortTermCache.commitSegmentFile(
                         itemId = itemId,
                         mediaSourceId = route.mediaSourceId,
@@ -826,6 +843,7 @@ class LocalStreamProxy(
         hasRangeHeader: Boolean,
         countAsShortTermHit: Boolean,
         t0: Long,
+        prefix: ShortTermReadPlan.PartialHit? = null,
     ): Boolean {
         try {
             if (!transfer.awaitHeaders()) {
@@ -833,6 +851,13 @@ class LocalStreamProxy(
             }
             val total = transfer.totalLength
             if (total <= 0L) return false
+            if (prefix != null) {
+                val meta = prefix.meta
+                if (prefix.totalLength != total ||
+                    (!meta.etag.isNullOrBlank() && !transfer.etag.isNullOrBlank() && meta.etag != transfer.etag) ||
+                    (!meta.lastModified.isNullOrBlank() && !transfer.lastModified.isNullOrBlank() && meta.lastModified != transfer.lastModified)
+                ) return false
+            }
             val effectiveEnd = min(reqEnd ?: (total - 1L), total - 1L)
             if (effectiveEnd < reqStart) return false
             val contentLen = effectiveEnd - reqStart + 1L
@@ -856,9 +881,10 @@ class LocalStreamProxy(
                 append("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n")
             }
             out.write(headerText.toByteArray(Charsets.ISO_8859_1))
+            if (prefix != null) streamSlices(prefix.prefixSlices, out, itemId, isShortTerm = true)
             out.flush()
 
-            var cursor = reqStart
+            var cursor = prefix?.upstreamStart ?: reqStart
             val buf = ByteArray(STREAM_BUFFER_SIZE)
             var raf: RandomAccessFile? = null
             try {
@@ -924,7 +950,7 @@ class LocalStreamProxy(
                     )
                     resp.use {
                         lastUpstreamStatusByItem[itemId] = it.code
-                        if (it.code == 206 || it.code == 200) {
+                        if (it.code == 206 && parseContentRangeStart(it.header("Content-Range")) == cursor) {
                             val bodyStream = it.body?.byteStream()
                             if (bodyStream != null) {
                                 out.flush()
@@ -1067,6 +1093,11 @@ class LocalStreamProxy(
                             return
                         }
                         is ShortTermReadPlan.PartialHit -> {
+                            val pending = findAndAttachInFlight(itemId, route, plan.upstreamStart)
+                            if (pending != null && streamFromInFlight(
+                                    pending, client, route, itemId, reqStart, reqEnd, rangeHeader != null,
+                                    countAsShortTermHit = true, t0 = t0, prefix = plan,
+                                )) return
                             recordKnownStreamMeta(itemId, route.mediaSourceId, plan.totalLength, plan.meta.contentType)
                             val remRange = if (plan.upstreamEndInclusive != null) {
                                 "bytes=${plan.upstreamStart}-${plan.upstreamEndInclusive}"
@@ -1155,7 +1186,7 @@ class LocalStreamProxy(
                     }
 
                     // 2. Live in-flight coalescing: join active download instead of restarting
-                    val joined = findAndAttachInFlight(itemId, route.mediaSourceId, reqStart)
+                    val joined = findAndAttachInFlight(itemId, route, reqStart)
                     if (joined != null) {
                         val served = streamFromInFlight(
                             transfer = joined,

@@ -64,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -77,6 +78,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.liuguang.player.R
@@ -84,7 +88,11 @@ import com.liuguang.player.data.CardImageResult
 import com.liuguang.player.data.DetailMemoryCache
 import com.liuguang.player.data.EmbyApiClient
 import com.liuguang.player.data.EmbyItem
+import com.liuguang.player.data.GalleryFeatureGate
 import com.liuguang.player.data.ItemPreviewCache
+import com.liuguang.player.data.QualityLimitOption
+import com.liuguang.player.player.DecodeMode
+import com.liuguang.player.player.PlaybackPrewarmer
 import com.liuguang.player.data.SeriesEpisodePickerPolicy
 import com.liuguang.player.data.SeriesEpisodesMemoryCache
 import com.liuguang.player.data.SessionStore
@@ -114,6 +122,7 @@ fun SeriesScreen(
     initialTitle: String,
     apiClient: EmbyApiClient,
     sessionStore: SessionStore,
+    playbackPrewarmer: PlaybackPrewarmer,
     detailMemoryCache: DetailMemoryCache,
     seriesEpisodesMemoryCache: SeriesEpisodesMemoryCache,
     itemPreviewCache: ItemPreviewCache? = null,
@@ -178,6 +187,55 @@ fun SeriesScreen(
     val title = seriesItem?.name?.takeIf { it.isNotBlank() } ?: initialTitle.ifBlank { "番剧" }
     val primaryAction = remember(episodes) {
         SeriesEpisodePickerPolicy.resolvePrimaryAction(episodes)
+    }
+    // 仅预热主按钮对应的一集，启动播放器后由播放器接管。
+    val owner = LocalLifecycleOwner.current
+    val target = primaryAction?.episode?.takeIf {
+        it.id.isNotBlank() && (it.seriesId.isNullOrBlank() || it.seriesId == seriesId)
+    }
+    var launched by remember(serverId, seriesId) { mutableStateOf(false) }
+    val warming = remember(serverId, seriesId) { mutableStateOf<String?>(null) }
+    val playEpisode: (EmbyItem) -> Unit = { ep ->
+        launched = true
+        warming.value?.takeIf { it != ep.id }?.let(playbackPrewarmer::releaseUnusedWarmController)
+        warming.value = null
+        onPlayEpisode(ep)
+    }
+    if (target != null && GalleryFeatureGate.enableDetailPlaybackPrefetch(sessionStore.getActiveServer())) {
+        DisposableEffect(owner, serverId, seriesId, target.id) {
+            fun releaseUnused() {
+                if (warming.value == target.id) {
+                    warming.value = null
+                    playbackPrewarmer.releaseUnusedWarmController(target.id)
+                }
+            }
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START && launched) {
+                    launched = false
+                } else if (event == Lifecycle.Event.ON_START &&
+                    sessionStore.getQualityLimit() == QualityLimitOption.ORIGINAL &&
+                    apiClient.activeServerId() == serverId
+                ) {
+                    val session = sessionStore.getSession() ?: return@LifecycleEventObserver
+                    warming.value = target.id
+                    playbackPrewarmer.warmUpController(target.id, DecodeMode.fromId(sessionStore.getDecodeModeId()))
+                    playbackPrewarmer.prefetchForDetail(
+                        userId = session.userId,
+                        itemId = target.id,
+                        token = session.accessToken,
+                        resumePositionTicks = target.userData?.playbackPositionTicks ?: 0L,
+                        localProxyEnabled = sessionStore.isLocalProxyEnabled(),
+                    )
+                } else if (event == Lifecycle.Event.ON_STOP) {
+                    releaseUnused()
+                }
+            }
+            owner.lifecycle.addObserver(observer)
+            onDispose {
+                owner.lifecycle.removeObserver(observer)
+                releaseUnused()
+            }
+        }
     }
     val seasonGroups = remember(episodes) {
         val grouped = episodes.groupBy { it.parentIndexNumber ?: 1 }
@@ -459,7 +517,7 @@ fun SeriesScreen(
                         isFavorite = isFavorite,
                         onPlayFromStart = {
                             val firstEp = currentSeasonEpisodes.firstOrNull() ?: episodes.firstOrNull()
-                            firstEp?.let(onPlayEpisode)
+                            firstEp?.let(playEpisode)
                         },
                         onToggleFavorite = {
                             val session = sessionStore.getSession() ?: return@SeriesScreenContent
@@ -486,12 +544,12 @@ fun SeriesScreen(
                         nextEpisodes = nextUp,
                         listState = listState,
                         onBack = onBack,
-                        onPrimaryPlay = { primaryEp?.let(onPlayEpisode) },
+                        onPrimaryPlay = { primaryEp?.let(playEpisode) },
                         onToggleOverview = { overviewExpanded = !overviewExpanded },
                         onSelectSeason = { selectedSeason = it },
-                        onClickEpisode = { it.rawEpisode?.let(onPlayEpisode) },
+                        onClickEpisode = { it.rawEpisode?.let(playEpisode) },
                         onLongPressEpisode = { it.rawEpisode?.let { ep -> inspectedEpisode = ep } },
-                        onClickNextEpisode = { it.rawEpisode?.let(onPlayEpisode) },
+                        onClickNextEpisode = { it.rawEpisode?.let(playEpisode) },
                         onClickCast = { person ->
                             if (person.id.isNotBlank()) onOpenPerson(person.id, person.name, person.imageTag)
                         },
@@ -560,7 +618,7 @@ fun SeriesScreen(
                         text = "播放",
                         onClick = {
                             inspectedEpisode = null
-                            onPlayEpisode(epSheet)
+                            playEpisode(epSheet)
                         },
                         modifier = Modifier.weight(1f),
                     )

@@ -89,6 +89,10 @@
   - `components/lg/`：通用组件库（大标题、底部栏、按钮、分组列表、开关、分段控件、底部弹层、操作表、卡片、长按菜单、空状态、顶部横幅、头像、数字滚动、流光下拉刷新、选集格子 `LgEpisodeGrid`）；`components/CommonUi.kt`、`UserAvatar.kt` 已改为使用 `LgTheme`（0.2.0 起全部页面无硬编码色值/圆角/字号，只允许在 `ui/theme/` 里写）
 - 调试预览：`app/src/debug/.../LgComponentPreviews.kt`（只进 debug 包）。
 
+## 0.5.19（versionCode 83）起播优化
+
+画廊剧集页为主播放集预热。起播复用同一会话的播放信息，保留当前媒体源可接管的在途预读。拖动和换源仍清理旧请求，未实际预演时不向预热内核发送停止命令。验证快速点击播放、续播、切集及切换线路，关注首帧耗时和重复请求。
+
 ## 发新版步骤
 
 1. 改 `app/build.gradle.kts` 的 `versionCode`（+1）和 `versionName`。**同时更新本 README**（改到房间服务时更新 `ops/watch-room/README.md`，改到界面规范时更新 `DESIGN.md`）。

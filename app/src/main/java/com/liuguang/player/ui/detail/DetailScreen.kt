@@ -83,6 +83,7 @@ import com.liuguang.player.data.EmbyItem
 import com.liuguang.player.data.EpisodeNavigation
 import com.liuguang.player.data.FavoriteTogglePolicy
 import com.liuguang.player.data.GalleryFeatureGate
+import com.liuguang.player.data.QualityLimitOption
 import com.liuguang.player.data.ItemPreviewCache
 import com.liuguang.player.data.SeriesEpisodesMemoryCache
 import com.liuguang.player.data.SessionStore
@@ -189,7 +190,7 @@ fun DetailScreen(
         val session = sessionStore.getSession() ?: return@LaunchedEffect
         val mode = DecodeMode.fromId(sessionStore.getDecodeModeId())
         playbackPrewarmer.warmUpController(itemId, mode)
-        if (allowPrefetch && isPlayableType) {
+        if (allowPrefetch && isPlayableType && sessionStore.getQualityLimit() == QualityLimitOption.ORIGINAL) {
             playbackPrewarmer.prefetchForDetail(
                 userId = session.userId,
                 itemId = itemId,

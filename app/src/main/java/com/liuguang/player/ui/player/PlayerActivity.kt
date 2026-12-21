@@ -1088,7 +1088,7 @@ class PlayerActivity : ComponentActivity() {
                 null
             } else {
                 // Wait briefly if DetailScreen's prefetch for this item is currently in flight
-                app.playbackPrewarmer.getOrAwaitPrefetched(session.userId, itemId)
+                app.playbackPrewarmer.getOrAwaitPrefetched(session.userId, itemId, session.accessToken)
             }
             val resolved = playbackStarter.resolvePlaybackInfo(
                 userId = session.userId,
@@ -1148,7 +1148,7 @@ class PlayerActivity : ComponentActivity() {
             val cacheItemKey = if (serverId == ServerProfile.GALLERY_SERVER_ID) itemId else "${serverId}_$itemId"
             val useProxy = localProxyEnabledState.value && !streamResolved.isTranscoding
             val effectiveUrl = if (useProxy) {
-                app.localStreamProxy.abortActiveUpstreams()
+                app.localStreamProxy.prepareForPlayback(cacheItemKey, source.id, streamResolved.url)
                 val sourceIdForRefresh = source.id
                 val uidForRefresh = session.userId
                 val tokenForRefresh = session.accessToken
