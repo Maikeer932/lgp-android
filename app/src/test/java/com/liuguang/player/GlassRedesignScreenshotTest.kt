@@ -507,8 +507,8 @@ class GlassRedesignScreenshotTest {
                 }
                 ServerSwitchSheetContent(
                     servers = listOf(
-                        ServerSheetItemUi("gallery", "流光画廊", "主线路 · 已连接", "流", LgColors.Dark.galleryAvatar, true),
-                        ServerSheetItemUi("other", "家庭影音服", "2 条线路 · 最快 86 ms", "E", LgColors.Dark.otherServerAvatar, false),
+                        ServerSheetItemUi("gallery", "流光画廊", "8分钟前 · 电影 12,846 部 · 剧集 2,391 部", "流", LgColors.Dark.galleryAvatar, true),
+                        ServerSheetItemUi("other", "家庭影音服", "2小时前 · 电影 3,420 部 · 剧集 518 部", "E", LgColors.Dark.otherServerAvatar, false),
                     ),
                     hasGallery = true,
                     onSelectServer = {},
