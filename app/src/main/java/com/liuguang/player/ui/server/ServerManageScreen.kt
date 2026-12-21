@@ -129,12 +129,13 @@ fun ServerSwitcherSheet(
     onManageServers: () -> Unit,
 ) {
     val context = LocalContext.current
+    val activityNow = ServerActivityStore.rememberActivityTimeNow()
     LaunchedEffect(servers) { ServerActivityStore.refresh(context, servers) }
     val items = servers.map { srv ->
             ServerSheetItemUi(
                 id = srv.id,
                 name = srv.displayName,
-                subtitle = ServerActivityStore.subtitle(context, srv),
+                subtitle = ServerActivityStore.subtitle(context, srv, activityNow),
                 initial = srv.displayName.trim().firstOrNull()?.uppercase() ?: "E",
                 avatarColor = if (srv.isGallery) LgColors.Dark.galleryAvatar else LgColors.Dark.otherServerAvatar,
                 isCurrent = srv.id == activeServerId,
@@ -283,7 +284,7 @@ fun ServerSwitchSheetContent(
                                 lineHeight = LgType.footnote.lineHeight,
                                 color = colors.label2,
                                 style = LgTheme.type.footnote.tabularNums(),
-                                maxLines = 1,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -375,6 +376,7 @@ fun ServerManageScreen(
     var addRouteServer by remember { mutableStateOf<ServerProfile?>(null) }
     var newRouteText by remember { mutableStateOf("") }
     val activityContext = LocalContext.current
+    val activityNow = ServerActivityStore.rememberActivityTimeNow()
     LaunchedEffect(servers) { ServerActivityStore.refresh(activityContext, servers) }
 
     Box(
@@ -457,7 +459,7 @@ fun ServerManageScreen(
             } else {
                 items(servers, key = { it.id }, contentType = { "server_card" }) { srv ->
                     val isActive = srv.id == activeServer?.id
-                    val countText = ServerActivityStore.subtitle(activityContext, srv)
+                    val countText = ServerActivityStore.subtitle(activityContext, srv, activityNow)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -514,7 +516,7 @@ fun ServerManageScreen(
                                 text = countText,
                                 color = colors.label2,
                                 style = LgTheme.type.footnote.tabularNums(),
-                                maxLines = 1,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }

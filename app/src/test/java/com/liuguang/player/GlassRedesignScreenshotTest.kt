@@ -538,7 +538,7 @@ class GlassRedesignScreenshotTest {
             LgAmbientBackdrop(preset = LgAmbientPreset.SETTINGS)
             SettingsScreenContent(
                 versionName = BuildConfig.VERSION_NAME,
-                serverStatusLine = "流光画廊 · 主线路已连接",
+                serverStatusLine = "8分钟前 · 电影 12,846 部 · 剧集 2,391 部",
                 serverCountText = "2 台",
                 serverOnline = true,
                 routeSummaryText = "主线路 · 42 ms",

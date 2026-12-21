@@ -1,17 +1,26 @@
 package com.liuguang.player.data
 
 import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.liuguang.player.LiuguangApp
-import java.time.Instant
 import java.time.OffsetDateTime
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -24,27 +33,108 @@ object ServerActivityStore {
     private fun prefs(context: Context) = context.getSharedPreferences("server_activity", Context.MODE_PRIVATE)
     internal fun key(s: ServerProfile) = "${s.id.length}:${s.id}:${s.userId}"
 
-    fun subtitle(context: Context, server: ServerProfile): String {
+    @Composable
+    fun rememberActivityTimeNow(): Long {
+        val lifecycleOwner = LocalLifecycleOwner.current
+        var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+        var isResumed by remember(lifecycleOwner) {
+            mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+        }
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_RESUME -> {
+                        nowMillis = System.currentTimeMillis()
+                        isResumed = true
+                    }
+                    Lifecycle.Event.ON_PAUSE -> isResumed = false
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        LaunchedEffect(isResumed) {
+            if (!isResumed) return@LaunchedEffect
+            while (true) {
+                val current = System.currentTimeMillis()
+                nowMillis = current
+                val waitMs = 60_000L - (current % 60_000L)
+                delay(waitMs.coerceIn(1_000L, 60_000L))
+            }
+        }
+        return nowMillis
+    }
+
+    fun subtitle(
+        context: Context,
+        server: ServerProfile,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): String {
         if (!server.hasValidSession) return "未登录"
         revision.intValue // Compose 订阅主线程刷新
         val k = key(server)
         val store = prefs(context)
-        return format(store.getLong("$k.watch", 0), store.getLong("$k.count", -1))
+        val watch = store.getLong("$k.watch", 0L)
+        val movies = store.getLong("$k.movies", -1L)
+        val series = store.getLong("$k.series", -1L)
+        return format(watch, movies, series, nowMillis)
     }
 
-    internal fun format(watch: Long, count: Long): String {
-        val time = if (watch > 0) {
-            val t = Instant.ofEpochMilli(watch).atZone(ZoneId.systemDefault())
-            val today = java.time.LocalDate.now()
-            val pattern = when (t.toLocalDate()) {
-                today -> "今天 HH:mm"
-                today.minusDays(1) -> "昨天 HH:mm"
-                else -> if (today.year == t.year) "M月d日" else "yyyy年M月d日"
+    internal fun format(
+        watch: Long,
+        movieCount: Long,
+        seriesCount: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): String {
+        val time = if (watch > 0L) {
+            val elapsedSeconds = ((nowMillis - watch) / 1000L).coerceAtLeast(0L)
+            when {
+                elapsedSeconds < 60L -> "刚刚"
+                elapsedSeconds < 3_600L -> "${elapsedSeconds / 60L}分钟前"
+                elapsedSeconds < 86_400L -> "${elapsedSeconds / 3_600L}小时前"
+                else -> "${elapsedSeconds / 86_400L}天前"
             }
-            "上次观看 " + t.format(DateTimeFormatter.ofPattern(pattern, Locale.CHINA))
-        } else "暂无观看记录"
-        val films = if (count < 0) "影片数待同步" else String.format(Locale.US, "%,d 部影片", count)
+        } else {
+            "暂无观看记录"
+        }
+        val films = if (movieCount >= 0L && seriesCount >= 0L) {
+            String.format(Locale.US, "电影 %,d 部 · 剧集 %,d 部", movieCount, seriesCount)
+        } else {
+            "影片数待同步"
+        }
         return "$time · $films"
+    }
+
+    internal fun parseCounts(json: JSONObject?): Pair<Long, Long>? {
+        if (json == null) return null
+        if (!json.has("MovieCount") || json.isNull("MovieCount")) return null
+        if (!json.has("SeriesCount") || json.isNull("SeriesCount")) return null
+        val movies = json.optLong("MovieCount", -1L)
+        val series = json.optLong("SeriesCount", -1L)
+        if (movies < 0L || series < 0L) return null
+        return movies to series
+    }
+
+    internal fun recordCounts(
+        context: Context,
+        server: ServerProfile,
+        movieCount: Long,
+        seriesCount: Long,
+    ) {
+        if (!server.hasValidSession || movieCount < 0L || seriesCount < 0L) return
+        val k = key(server)
+        val store = prefs(context)
+        if (store.getLong("$k.movies", -1L) == movieCount &&
+            store.getLong("$k.series", -1L) == seriesCount
+        ) {
+            return
+        }
+        store.edit()
+            .putLong("$k.movies", movieCount)
+            .putLong("$k.series", seriesCount)
+            .apply()
+        revision.intValue++
     }
 
     fun watched(context: Context, server: ServerProfile, time: Long = System.currentTimeMillis()) {
@@ -81,11 +171,8 @@ object ServerActivityStore {
                     "IncludeItemTypes" to "Movie,Episode,Video", "EnableImages" to "false",
                     "EnableUserData" to "true", "Limit" to "1")) }
                 val c = counts.await()
-                val movies = c?.optInt("MovieCount", -1) ?: -1
-                val series = c?.optInt("SeriesCount", -1) ?: -1
-                if (movies >= 0 && series >= 0) {
-                    prefs(context).edit().putLong("$k.count", movies.toLong() + series).apply()
-                    revision.intValue++
+                parseCounts(c)?.let { (movies, series) ->
+                    recordCounts(context, s, movies, series)
                 }
                 val h = history.await()
                 val raw = h?.optJSONArray("Items")?.optJSONObject(0)?.optJSONObject("UserData")?.optString("LastPlayedDate")

@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -193,7 +194,8 @@ class Release0214Test {
                 LgTheme {
                     SettingsScreenContent(
                         versionName = BuildConfig.VERSION_NAME,
-                        serverStatusLine = "流光画廊 · 主线路已连接",
+                        serverStatusLine = "8分钟前 · 电影 12,846 部 · 剧集 2,391 部",
+                        onSwitchServer = { clicked.add("切换服务器") },
                         onSpeedVisibility = { visible -> if (!visible) clicked.add("显示播放网速") },
                         onProxyChange = { enabled -> if (!enabled) clicked.add("本地播放代理") },
                         onClickDecode = { clicked.add("视频解码") },
@@ -209,6 +211,15 @@ class Release0214Test {
                     )
                 }
             }
+            shadowOf(Looper.getMainLooper()).idle()
+            composeRule.waitForIdle()
+
+            // 设置页顶部已移除搜索按钮与服务器卡右侧 ⇄
+            composeRule.onNodeWithContentDescription("搜索").assertDoesNotExist()
+            composeRule.onNodeWithText("⇄").assertDoesNotExist()
+
+            // 服务器卡片整行仍可点击切换
+            composeRule.onNodeWithText("流光画廊").performClick()
             shadowOf(Looper.getMainLooper()).idle()
             composeRule.waitForIdle()
 
@@ -231,7 +242,7 @@ class Release0214Test {
                 shadowOf(Looper.getMainLooper()).idle()
                 composeRule.waitForIdle()
             }
-            assertEquals(expectedRows, clicked)
+            assertEquals(listOf("切换服务器") + expectedRows, clicked)
         } finally {
             controller.pause().stop().destroy()
         }

@@ -120,7 +120,6 @@ fun SettingsScreen(
     onManageServers: () -> Unit,
     onLoginGallery: () -> Unit,
     onAddOtherServer: () -> Unit,
-    onOpenSearch: () -> Unit = {},
     onBack: (() -> Unit)? = null,
     scrollToTopTrigger: Int = 0,
 ) {
@@ -234,10 +233,11 @@ fun SettingsScreen(
     val speedLabel = LONG_PRESS_SPEED_OPTIONS.firstOrNull { it.first == longPressSpeed }?.second ?: "2.0×"
 
     val totalCacheBytes = imageCacheBytes + resumeCacheBytes + homeCacheBytes
+    val activityNow = ServerActivityStore.rememberActivityTimeNow()
     LaunchedEffect(activeServerId, activeServer?.userId) {
         ServerActivityStore.refresh(context, listOfNotNull(activeServer))
     }
-    val serverStatusLine = activeServer?.let { ServerActivityStore.subtitle(context, it) } ?: "点击添加服务器"
+    val serverStatusLine = activeServer?.let { ServerActivityStore.subtitle(context, it, activityNow) } ?: "点击添加服务器"
     val routeSummary = activeServer?.let { srv ->
         val idx = srv.lockedUrlIndex ?: srv.activeUrlIndex
         when {
@@ -322,7 +322,6 @@ fun SettingsScreen(
                     bannerState?.show("你发现了流光 ✨", LgBannerTone.Info, durationMillis = 2_000L)
                 }
             },
-            onOpenSearch = onOpenSearch,
             onClickDecode = { showDecodeSheet = true },
             onClickSubtitle = { showSubtitleSheet = true },
             onClickSpeed = { showSpeedSheet = true },
@@ -837,7 +836,6 @@ fun SettingsScreenContent(
     cacheSummaryText: String = "0 B",
     updateSummaryText: String = "已是最新",
     onTapVersion: () -> Unit = {},
-    onOpenSearch: () -> Unit = {},
     onClickDecode: () -> Unit = {},
     onClickSubtitle: () -> Unit = {},
     onClickSpeed: () -> Unit = {},
@@ -898,8 +896,6 @@ fun SettingsScreenContent(
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text("设置", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = colors.warmLabel,
                 modifier = Modifier.weight(1f).padding(start = 6.dp))
-            LgGlassCircleButton(iconRes = R.drawable.ic_lg_search, contentDescription = "搜索",
-                onClick = onOpenSearch, size = 44.dp, iconSize = 21.dp, iconTint = colors.warmLabel)
         }
         Row(
             modifier = Modifier
@@ -915,7 +911,7 @@ fun SettingsScreenContent(
                     fallbackFillColor = LgGlassFallbackCardFill,
                 )
                 .clip(RoundedCornerShape(28.dp)).clickable(onClick = onSwitchServer)
-                .padding(start = 14.dp, top = 12.dp, end = 12.dp, bottom = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -943,11 +939,10 @@ fun SettingsScreenContent(
                     fontSize = LgType.footnote.fontSize,
                     lineHeight = LgType.footnote.lineHeight,
                     color = colors.warmLabel.copy(alpha = 0.70f),
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Text("⇄", color = colors.warmLabel, fontSize = 24.sp)
         }
 
         groups.forEach { (header, rows) ->

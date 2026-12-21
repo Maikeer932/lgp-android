@@ -706,7 +706,6 @@ private fun AppNavHost(
                     recreateCount = app.mainActivityRecreateCount.get(),
                     onManageServers = { navController.navigate("manage_servers") },
                     onAddOtherServer = { navController.navigate("add_server") },
-                    onOpenSearch = { navController.navigate("search") },
                     onBack = null,
                     scrollToTopTrigger = settingsScrollToTopTick,
                 )
