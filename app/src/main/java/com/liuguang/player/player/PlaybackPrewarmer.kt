@@ -195,66 +195,6 @@ class PlaybackPrewarmer(
             upstreamUrl = remoteUrl,
             mediaSourceId = source.id,
         )
-        val resumeSec = TimeTicks.ticksToSeconds(resumePositionTicks)
-        if (resumeSec <= 30.0) {
-            return
-        }
-        return
-        if (!prerollGuard.tryAcquire(itemId)) return
-
-        prerollJob?.cancel()
-        prerollJob = scope.launch(Dispatchers.Default) {
-            try {
-                // Wait briefly for warmController to finish init
-                var ctrl: PlayerController? = null
-                for (i in 0 until 25) {
-                    if (!isActive) return@launch
-                    ctrl = synchronized(lock) {
-                        if (warmForItemId == itemId) warmController else null
-                    }
-                    if (ctrl != null) break
-                    delay(100L)
-                }
-                if (ctrl == null || !isActive) return@launch
-
-                val remoteUrl = apiClient.buildStreamUrl(itemId, source, info.playSessionId, token)
-                val bytesBefore = synchronized(lock) {
-                    if (!isActive || warmController !== ctrl || warmForItemId != itemId) return@launch
-                    val proxyUrl = localStreamProxy.registerStream(
-                        itemId = itemId,
-                        upstreamUrl = remoteUrl,
-                        mediaSourceId = source.id,
-                        isPreroll = true,
-                    )
-                    val before = localStreamProxy.bytesForwardedForItem(itemId)
-                    ctrl.startPrerollPaused(proxyUrl, max(0.0, resumeSec - 3.0))
-                    prerollController = ctrl
-                    before
-                }
-
-                // Wait for file-loaded then ~4MB forwarded (bounded to 8s max)
-                var loaded = false
-                var bytesAtLoaded = bytesBefore
-                val deadlineMs = System.currentTimeMillis() + 8_000L
-                while (isActive && System.currentTimeMillis() < deadlineMs) {
-                    if (!loaded && ctrl.isPrerollFileLoaded()) {
-                        loaded = true
-                        bytesAtLoaded = localStreamProxy.bytesForwardedForItem(itemId)
-                    }
-                    if (loaded) {
-                        val delta = localStreamProxy.bytesForwardedForItem(itemId) - bytesAtLoaded
-                        if (delta >= PREROLL_TARGET_BYTES) break
-                    }
-                    delay(150L)
-                }
-            } catch (e: Exception) {
-                Log.d(TAG, "preroll item_id=$itemId ended: ${e.javaClass.simpleName}")
-            } finally {
-                synchronized(lock) {
-                    if (prerollJob === coroutineContext[Job]) cancelPrerollLocked()
-                }
-            }
-        }
     }
 
     private fun cancelPrerollLocked() {
