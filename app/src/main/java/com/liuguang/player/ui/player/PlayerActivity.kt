@@ -1097,6 +1097,7 @@ class PlayerActivity : ComponentActivity() {
                 currentPlaybackGeneration = currentGen,
                 forceFresh = forceFresh,
                 reason = reason,
+                startTimeTicks = resumePositionTicks,
             )
             // Mark real playback started on this device so any older prefetched PlaybackInfo is invalidated
             app.playbackPrewarmer.markPlaybackStarted()

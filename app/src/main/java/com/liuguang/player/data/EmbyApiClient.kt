@@ -875,6 +875,14 @@ class EmbyApiClient(
         itemId: String,
         reason: PlaybackInfoReason,
     ): PlaybackInfoResponse =
+        getPlaybackInfo(userId, itemId, reason, 0L)
+
+    override suspend fun getPlaybackInfo(
+        userId: String,
+        itemId: String,
+        reason: PlaybackInfoReason,
+        startTimeTicks: Long,
+    ): PlaybackInfoResponse =
         withContext(Dispatchers.IO) {
             requestCounter.recordPlaybackInfoReason(reason, activeServerId())
             val qualityLimit = sessionStore.getQualityLimit()
@@ -886,14 +894,18 @@ class EmbyApiClient(
                 deviceProfile = profile,
             )
             val payload = json.encodeToString(bodyObj)
-            val url = "${activeBaseUrl()}/Items/$itemId/PlaybackInfo".toHttpUrl().newBuilder()
+            val urlBuilder = "${activeBaseUrl()}/Items/$itemId/PlaybackInfo".toHttpUrl().newBuilder()
                 .addQueryParameter("UserId", userId)
-                .build()
-            val req = Request.Builder()
-                .url(url)
+            if (startTimeTicks > 0L) {
+                urlBuilder.addQueryParameter("StartTimeTicks", startTimeTicks.toString())
+            }
+            val reqBuilder = Request.Builder()
+                .url(urlBuilder.build())
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeJsonOnce(req, "playbackInfo:$itemId:${reason.name}")
+            if (reason == PlaybackInfoReason.PREFETCH) {
+                reqBuilder.header("X-LG-Prewarm", "1")
+            }
+            executeJsonOnce(reqBuilder.build(), "playbackInfo:$itemId:${reason.name}")
         }
 
     override suspend fun reportPlayingStart(report: PlaybackReportRequest) {

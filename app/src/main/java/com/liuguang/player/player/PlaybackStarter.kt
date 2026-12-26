@@ -14,6 +14,12 @@ interface PlaybackApiGateway {
         itemId: String,
         reason: PlaybackInfoReason,
     ): PlaybackInfoResponse = getPlaybackInfo(userId, itemId)
+    suspend fun getPlaybackInfo(
+        userId: String,
+        itemId: String,
+        reason: PlaybackInfoReason,
+        startTimeTicks: Long,
+    ): PlaybackInfoResponse = getPlaybackInfo(userId, itemId, reason)
     suspend fun reportPlayingStart(report: PlaybackReportRequest)
 }
 
@@ -104,6 +110,7 @@ class PlaybackStarter(
         currentPlaybackGeneration: Long = 0L,
         forceFresh: Boolean = false,
         reason: PlaybackInfoReason = PlaybackInfoReason.START_PLAYBACK,
+        startTimeTicks: Long = 0L,
     ): ResolvedPlayback {
         val now = clockMs()
         if (
@@ -123,7 +130,7 @@ class PlaybackStarter(
                 localSubtitles = prefetched.localSubtitles,
             )
         }
-        val fresh = gateway.getPlaybackInfo(userId, itemId, reason)
+        val fresh = gateway.getPlaybackInfo(userId, itemId, reason, startTimeTicks)
         return ResolvedPlayback(
             info = fresh,
             fromPrefetch = false,

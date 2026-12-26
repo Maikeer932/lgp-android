@@ -133,7 +133,12 @@ class PlaybackPrewarmer(
             slot = request
             request.job = scope.launch {
                 try {
-                    val info = apiClient.getPlaybackInfo(userId, itemId, PlaybackInfoReason.PREFETCH)
+                    val info = apiClient.getPlaybackInfo(
+                        userId = userId,
+                        itemId = itemId,
+                        reason = PlaybackInfoReason.PREFETCH,
+                        startTimeTicks = resumePositionTicks,
+                    )
                     val fetchedAt = System.currentTimeMillis()
                     val source = info.mediaSources.firstOrNull()
                     val remoteSubs = if (source != null) {
@@ -182,17 +187,19 @@ class PlaybackPrewarmer(
     ) {
         if (!localProxyEnabled) return
         val source = info.mediaSources.firstOrNull() ?: return
+        // 0.5.22: 无论从头播还是续播，统一用 LocalStreamProxy 预热文件头前 2 MiB（0ms 本地命中、与真实起播合并）；
+        // 续播偏移点 16 MiB 块由服务端 playback-signer 依据 StartTimeTicks 并行预热进 rclone VFS 缓存。
+        val remoteUrl = apiClient.buildStreamUrl(itemId, source, info.playSessionId, token)
+        localStreamProxy.prefetchHeadBytes(
+            itemId = itemId,
+            upstreamUrl = remoteUrl,
+            mediaSourceId = source.id,
+        )
         val resumeSec = TimeTicks.ticksToSeconds(resumePositionTicks)
         if (resumeSec <= 30.0) {
-            // 新片从头播：直接通过 LocalStreamProxy 预热前 2 MiB（支持与真实起播实时合并）
-            val remoteUrl = apiClient.buildStreamUrl(itemId, source, info.playSessionId, token)
-            localStreamProxy.prefetchHeadBytes(
-                itemId = itemId,
-                upstreamUrl = remoteUrl,
-                mediaSourceId = source.id,
-            )
             return
         }
+        return
         if (!prerollGuard.tryAcquire(itemId)) return
 
         prerollJob?.cancel()
