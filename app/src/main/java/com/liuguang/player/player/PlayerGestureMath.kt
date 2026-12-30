@@ -104,6 +104,8 @@ class PlaybackSpeedSession(
     var longPressSpeed: Double = DEFAULT_LONG_PRESS_SPEED
         private set
 
+    private var longPressAnchorSpeed: Double = DEFAULT_LONG_PRESS_SPEED
+
     val activeSpeed: Double
         get() = if (isLongPressActive) longPressSpeed else baseSpeed
 
@@ -114,7 +116,9 @@ class PlaybackSpeedSession(
 
     fun startLongPress(initialSpeed: Double = DEFAULT_LONG_PRESS_SPEED): Double {
         isLongPressActive = true
-        longPressSpeed = initialSpeed.coerceIn(1.5, 3.0)
+        val clamped = initialSpeed.coerceIn(1.5, 3.0)
+        longPressAnchorSpeed = clamped
+        longPressSpeed = clamped
         return activeSpeed
     }
 
@@ -127,22 +131,25 @@ class PlaybackSpeedSession(
     fun updateLongPressDrag(dxFromAnchorPx: Float, stepPx: Float): Double {
         if (!isLongPressActive) return activeSpeed
         val threshold = stepPx.coerceAtLeast(1f)
-        longPressSpeed = when {
-            dxFromAnchorPx <= -threshold -> 1.5
-            dxFromAnchorPx >= threshold -> 3.0
-            else -> 2.0
-        }
+        val anchorIdx = LONG_PRESS_TIERS.indices.minByOrNull {
+            abs(LONG_PRESS_TIERS[it] - longPressAnchorSpeed)
+        } ?: 1
+        val stepDelta = (dxFromAnchorPx / threshold).toInt()
+        val targetIdx = (anchorIdx + stepDelta).coerceIn(0, LONG_PRESS_TIERS.lastIndex)
+        longPressSpeed = LONG_PRESS_TIERS[targetIdx]
         return activeSpeed
     }
 
     fun endLongPress(): Double {
         isLongPressActive = false
+        longPressAnchorSpeed = DEFAULT_LONG_PRESS_SPEED
         longPressSpeed = DEFAULT_LONG_PRESS_SPEED
         return activeSpeed
     }
 
     companion object {
         const val DEFAULT_LONG_PRESS_SPEED = 2.0
+        val LONG_PRESS_TIERS = listOf(1.5, 2.0, 3.0)
         val PRESET_SPEEDS = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
     }
 }

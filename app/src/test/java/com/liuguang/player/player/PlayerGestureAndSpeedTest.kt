@@ -91,4 +91,18 @@ class PlayerGestureAndSpeedTest {
         assertEquals(1.25, session.endLongPress(), 0.001)
         assertFalse(session.isLongPressActive)
     }
+
+    @Test
+    fun longPressSpeedRespectsCustomInitial1_5xWithoutSnappingBackTo2x() {
+        val session = PlaybackSpeedSession(initialBaseSpeed = 1.0)
+        assertEquals(1.5, session.startLongPress(1.5), 0.001)
+        // Slight finger jitter below step threshold stays at 1.5x
+        assertEquals(1.5, session.updateLongPressDrag(dxFromAnchorPx = 25f, stepPx = 120f), 0.001)
+        // Drag right one step -> 2.0x, two steps -> 3.0x
+        assertEquals(2.0, session.updateLongPressDrag(dxFromAnchorPx = 140f, stepPx = 120f), 0.001)
+        assertEquals(3.0, session.updateLongPressDrag(dxFromAnchorPx = 260f, stepPx = 120f), 0.001)
+        // Drag left stays clamped at 1.5x
+        assertEquals(1.5, session.updateLongPressDrag(dxFromAnchorPx = -150f, stepPx = 120f), 0.001)
+        assertEquals(1.0, session.endLongPress(), 0.001)
+    }
 }

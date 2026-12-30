@@ -1,5 +1,5 @@
-# Keep JNI classes for libmpv
--keep class dev.jdtech.mpv.** { *; }
+# Keep Jellyfin Media3 FFmpeg decoder classes loaded via reflection by DefaultRenderersFactory
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
 
 # Keep kotlinx.serialization @Serializable classes and generated serializers (official rules)
 -keepattributes *Annotation*, InnerClasses

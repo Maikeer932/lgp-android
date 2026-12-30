@@ -1,6 +1,7 @@
 package com.liuguang.player.player
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Debug
 import android.os.Handler
@@ -8,18 +9,38 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.extractor.DefaultExtractorsFactory
 import com.liuguang.player.data.ExternalSubtitleSpec
 import com.liuguang.player.data.SubtitleSelector
 import com.liuguang.player.data.TrackOption
-import dev.jdtech.mpv.MPVLib
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
+import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
 enum class DecodeMode(
@@ -32,23 +53,23 @@ enum class DecodeMode(
     HW_EMBED(
         id = "hw_embed",
         label = "硬解+（默认，更省电）",
-        note = "字幕为简易显示",
-        hwdec = "mediacodec",
-        vo = "mediacodec_embed",
+        note = "Media3 原生硬解",
+        hwdec = "media3-hw",
+        vo = "surface",
     ),
     HW_COPY(
         id = "hw_copy",
         label = "硬解（兼容）",
         note = null,
-        hwdec = "mediacodec-copy",
-        vo = "gpu",
+        hwdec = "media3-hw",
+        vo = "surface",
     ),
     SW(
         id = "sw",
         label = "软解",
         note = null,
-        hwdec = "no",
-        vo = "gpu",
+        hwdec = "media3-sw",
+        vo = "surface",
     );
 
     companion object {
@@ -111,242 +132,296 @@ data class PlayerState(
     val errorMessage: String? = null,
 )
 
+@OptIn(UnstableApi::class)
 class PlayerController(
     context: Context,
     initialDecodeMode: DecodeMode = DecodeMode.HW_EMBED,
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val lock = Any()
 
-    private var mpv: MPVLib? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var bandwidthMeter: DefaultBandwidthMeter? = null
+    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+    private val httpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
+
+    @Volatile
     private var released = false
-    private var surfaceAttached = false
     private var attachedSurface: Surface? = null
+    private var miniWindowFillCropping = false
     private var currentDecodeMode: DecodeMode = initialDecodeMode
     private var lastLoadedUrl: String? = null
     private var lastAuthHeader: String = ""
     private var pendingExternalSubs: List<ExternalSubtitleSpec> = emptyList()
-    private var fileLoadedOnceForCurrentMedia = false
-    @Volatile
-    private var prerollFileLoadedFlag = false
-    @Volatile
-    private var pendingRestoreReadaheadAfterRestart = false
-    @Volatile
-    private var customMaxCacheEnabled = false
+    private var appliedExternalSubUrls: List<String> = emptyList()
     private var defaultSubApplied = false
     private var startupItemId: String = ""
     private var stateListener: ((PlayerState) -> Unit)? = null
 
+    private data class TrackRef(
+        val mediaTrackGroup: androidx.media3.common.TrackGroup,
+        val trackIndex: Int,
+    )
+
+    private val subtitleTrackRefs = LinkedHashMap<Int, TrackRef>()
+    private val audioTrackRefs = LinkedHashMap<Int, TrackRef>()
+
+    @Volatile
+    private var cachedDiagnostics: PlayerDiagnostics = PlayerDiagnostics()
+
+    @Volatile
+    private var cachedBufferedEndSec: Double = 0.0
+
+    @Volatile
+    private var cachedSpeedBytesPerSec: Double = 0.0
+
     private val _state = MutableStateFlow(PlayerState(decodeMode = initialDecodeMode))
     val state: StateFlow<PlayerState> = _state.asStateFlow()
 
-    private val eventObserver = object : MPVLib.EventObserver {
-        override fun event(eventId: Int) {
-            when (eventId) {
-                MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
-                    prerollFileLoadedFlag = true
-                    recordFileLoadedTiming()
-                    onFileLoaded()
-                }
-                MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
-                    restoreReadaheadIfDeferred()
-                    recordFirstFrameTiming()
-                    updateState { it.copy(isReady = true, isBuffering = false, errorMessage = null) }
-                }
+    private val positionTicker = object : Runnable {
+        override fun run() {
+            if (released) return
+            val player = exoPlayer
+            if (player != null) {
+                pollPlayerMetricsOnMain(player)
             }
-        }
-
-        override fun eventEndFile(reason: Int, error: Int) {
-            if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF) {
-                updateState {
-                    it.copy(
-                        isPlaying = false,
-                        isBuffering = false,
-                        eofSeq = it.eofSeq + 1,
-                    )
-                }
-            } else if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR) {
-                Log.w(TAG, "mpv end_file error=$error")
-                updateState {
-                    it.copy(
-                        isPlaying = false,
-                        isBuffering = false,
-                        lastEndFileError = error,
-                        errorMessage = "播放失败，请重试",
-                    )
-                }
-            }
-        }
-
-        override fun eventProperty(property: String, value: Double) {
-            when (property) {
-                "time-pos" -> {
-                    if (value.isFinite() && value >= 0.0) {
-                        updateState { it.copy(positionSec = value) }
-                    }
-                }
-                "duration" -> {
-                    if (value.isFinite() && value >= 0.0) {
-                        updateState { it.copy(durationSec = value) }
-                    }
-                }
-                "video-params/aspect" -> {
-                    if (value.isFinite() && value > 0.0) {
-                        updateState { it.copy(videoAspect = value) }
-                    }
-                }
-            }
-        }
-
-        override fun eventProperty(property: String, value: Boolean) {
-            when (property) {
-                "pause" -> {
-                    updateState { it.copy(isPlaying = !value) }
-                }
-                "paused-for-cache" -> {
-                    updateState { it.copy(isBuffering = value) }
-                }
-            }
-        }
-
-        override fun eventProperty(property: String, value: Long) {
-            when (property) {
-                "track-list/count" -> {
-                    refreshTracksAndMaybeApplyDefaultSub()
-                }
-                "video-params/w" -> {
-                    if (value > 0L) {
-                        updateState { it.copy(videoWidth = value.toInt()) }
-                    }
-                }
-                "video-params/h" -> {
-                    if (value > 0L) {
-                        updateState { it.copy(videoHeight = value.toInt()) }
-                    }
-                }
-            }
-        }
-
-        override fun eventProperty(property: String, value: String) {
-            when (property) {
-                "sub-text" -> {
-                    updateState { it.copy(overlaySubtitleText = value.trim()) }
-                }
-            }
+            mainHandler.postDelayed(this, POSITION_POLL_MS)
         }
     }
 
-    private val logObserver = object : MPVLib.LogObserver {
-        override fun logMessage(prefix: String, level: Int, text: String) {
-            if (
-                currentDecodeMode == DecodeMode.HW_EMBED &&
-                DecodeFallbackPolicy.isVoInitErrorLog(
-                    prefix = prefix,
-                    level = level,
-                    text = text,
-                    errorLevelThreshold = MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR,
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    updateState { it.copy(isBuffering = true) }
+                }
+                Player.STATE_READY -> {
+                    recordFileLoadedTiming()
+                    val player = exoPlayer
+                    val dur = player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L }?.let { it / 1000.0 }
+                    updateState {
+                        it.copy(
+                            isReady = true,
+                            isBuffering = false,
+                            durationSec = dur ?: it.durationSec,
+                            errorMessage = null,
+                        )
+                    }
+                }
+                Player.STATE_ENDED -> {
+                    updateState {
+                        it.copy(
+                            isPlaying = false,
+                            isBuffering = false,
+                            eofSeq = it.eofSeq + 1,
+                        )
+                    }
+                }
+                Player.STATE_IDLE -> {
+                    updateState { it.copy(isBuffering = false) }
+                }
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            updateState { it.copy(isPlaying = isPlaying) }
+        }
+
+        override fun onRenderedFirstFrame() {
+            recordFirstFrameTiming()
+            updateState { it.copy(isReady = true, isBuffering = false, errorMessage = null) }
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                val aspect = (videoSize.width.toDouble() * videoSize.pixelWidthHeightRatio.toDouble()) /
+                    videoSize.height.toDouble()
+                updateState {
+                    it.copy(
+                        videoWidth = videoSize.width,
+                        videoHeight = videoSize.height,
+                        videoAspect = if (aspect.isFinite() && aspect > 0.0) aspect else it.videoAspect,
+                    )
+                }
+            }
+        }
+
+        override fun onCues(cueGroup: CueGroup) {
+            val text = cueGroup.cues
+                .mapNotNull { it.text?.toString()?.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+            if (text != _state.value.overlaySubtitleText) {
+                updateState { it.copy(overlaySubtitleText = text) }
+            }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            refreshTracksOnMain(tracks)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            Log.w(TAG, "media3 player error code=${error.errorCode} name=${error.errorCodeName}: ${error.message}")
+            updateState {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    lastEndFileError = error.errorCode,
+                    errorMessage = "播放失败，请重试",
                 )
-            ) {
-                Log.w(TAG, "mpv vo error detected prefix=$prefix level=$level")
-                updateState { it.copy(voInitErrorDetected = true) }
             }
         }
     }
 
     init {
-        initMpv()
+        runOnMain {
+            if (!released) {
+                buildPlayerOnMain(currentDecodeMode)
+                mainHandler.postDelayed(positionTicker, POSITION_POLL_MS)
+            }
+        }
     }
 
-    private fun ensureCaBundleFile(): File? {
-        return try {
-            val outFile = File(appContext.filesDir, CA_ASSET_NAME)
-            appContext.assets.open(CA_ASSET_NAME).use { input ->
-                val bytes = input.readBytes()
-                if (!outFile.exists() || outFile.length() != bytes.size.toLong()) {
-                    outFile.writeBytes(bytes)
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun buildPlayerOnMain(mode: DecodeMode) {
+        releasePlayerInstanceOnMain()
+
+        val renderersFactory = DefaultRenderersFactory(appContext)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
+
+        if (mode == DecodeMode.SW) {
+            renderersFactory.setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                    mimeType,
+                    requiresSecureDecoder,
+                    requiresTunnelingDecoder,
+                )
+                if (MimeTypes.isVideo(mimeType)) {
+                    val sw = decoders.filter { it.softwareOnly }
+                    val hw = decoders.filterNot { it.softwareOnly }
+                    sw + hw
+                } else {
+                    decoders
                 }
             }
-            outFile
-        } catch (e: Exception) {
-            Log.w(TAG, "prepare cacert.pem failed: ${e.javaClass.simpleName}")
-            null
+        }
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 50_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000,
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val meter = DefaultBandwidthMeter.Builder(appContext).build()
+        bandwidthMeter = meter
+
+        val dataSourceFactory = DefaultDataSource.Factory(appContext, httpDataSourceFactory)
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        val player = ExoPlayer.Builder(appContext, renderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
+            .setBandwidthMeter(meter)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+
+        player.videoScalingMode = if (miniWindowFillCropping) {
+            C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+        } else {
+            C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        }
+        player.addListener(playerListener)
+        attachedSurface?.let { surface ->
+            if (surface.isValid) {
+                player.setVideoSurface(surface)
+            }
+        }
+        exoPlayer = player
+    }
+
+    private fun releasePlayerInstanceOnMain() {
+        val prev = exoPlayer
+        exoPlayer = null
+        if (prev != null) {
+            try {
+                prev.removeListener(playerListener)
+                prev.clearVideoSurface()
+                prev.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "release previous ExoPlayer failed: ${e.javaClass.simpleName}")
+            }
         }
     }
 
-    private fun initMpv() {
-        val instance = MPVLib.create(appContext)
-        if (instance == null) {
-            updateState { it.copy(isBuffering = false, errorMessage = "播放器内核初始化失败") }
-            return
+    private fun pollPlayerMetricsOnMain(player: ExoPlayer) {
+        val posMs = player.currentPosition.coerceAtLeast(0L)
+        val durMs = player.duration
+        val bufMs = player.bufferedPosition.coerceAtLeast(posMs)
+
+        val posSec = posMs / 1000.0
+        val durSec = if (durMs != C.TIME_UNSET && durMs > 0L) durMs / 1000.0 else _state.value.durationSec
+        val bufEndSec = bufMs / 1000.0
+        val cacheDurSec = (bufMs - posMs).coerceAtLeast(0L) / 1000.0
+        val bitrateBps = bandwidthMeter?.bitrateEstimate ?: 0L
+        val speedBytesPerSec = if (bitrateBps > 0L) bitrateBps / 8.0 else 0.0
+
+        cachedBufferedEndSec = bufEndSec
+        cachedSpeedBytesPerSec = speedBytesPerSec
+
+        val vFmt = player.videoFormat
+        val aFmt = player.audioFormat
+        val vCounters = player.videoDecoderCounters
+        val fps = vFmt?.frameRate?.takeIf { it > 0f }?.toDouble() ?: 0.0
+        val activeSpeed = player.playbackParameters.speed.toDouble().coerceAtLeast(0.25)
+
+        cachedDiagnostics = PlayerDiagnostics(
+            hwdecCurrent = currentDecodeMode.hwdec,
+            videoCodec = vFmt?.codecs?.takeIf { it.isNotBlank() } ?: vFmt?.sampleMimeType ?: "-",
+            width = vFmt?.width?.takeIf { it > 0 } ?: _state.value.videoWidth,
+            height = vFmt?.height?.takeIf { it > 0 } ?: _state.value.videoHeight,
+            containerFps = fps,
+            estimatedVfFps = fps * activeSpeed,
+            avsync = 0.0,
+            currentAo = aFmt?.sampleMimeType?.let { "audiotrack ($it)" } ?: "audiotrack (media3)",
+            audioSampleRate = aFmt?.sampleRate?.takeIf { it > 0 } ?: 0,
+            frameDropCount = vCounters?.droppedBufferCount ?: 0,
+            decoderFrameDropCount = vCounters?.skippedOutputBufferCount ?: 0,
+            cacheDurationSec = cacheDurSec,
+            cacheSpeedBytesPerSec = speedBytesPerSec,
+            pssMb = Debug.getPss() / 1024.0,
+            forwardCacheMb = 0.0,
+            backwardCacheMb = 0.0,
+        )
+
+        val cur = _state.value
+        if (kotlin.math.abs(posSec - cur.positionSec) >= 0.05 || kotlin.math.abs(durSec - cur.durationSec) >= 0.5) {
+            updateState { it.copy(positionSec = posSec, durationSec = durSec) }
         }
-        mpv = instance
-        instance.requestLogMessages("warn")
-
-        // Performance defaults (applied before init/loadfile)
-        instance.setOptionString("profile", "fast")
-        instance.setOptionString("scale", "bilinear")
-        instance.setOptionString("dscale", "bilinear")
-        instance.setOptionString("cscale", "bilinear")
-        instance.setOptionString("deband", "no")
-        instance.setOptionString("interpolation", "no")
-        instance.setOptionString("video-sync", "audio")
-        instance.setOptionString("framedrop", "vo")
-        instance.setOptionString("vd-lavc-dr", "yes")
-
-        // Startup optimization: lighter initial readahead & faster MKV/MP4 probing (connection reuse handled by LocalStreamProxy)
-        instance.setOptionString("demuxer-readahead-secs", PlaybackReadaheadPolicy.NORMAL_READAHEAD_SECS)
-        instance.setOptionString("demuxer-lavf-probesize", "2097152")
-        instance.setOptionString("demuxer-lavf-analyzeduration", "1.5")
-        instance.setOptionString("cache-pause-initial", "no")
-
-        // Core video & audio options for Android SurfaceView
-        instance.setOptionString("vo", "null")
-        instance.setOptionString("gpu-context", "android")
-        instance.setOptionString("opengl-es", "yes")
-        instance.setOptionString("hwdec", currentDecodeMode.hwdec)
-        instance.setOptionString("hwdec-codecs", "all")
-        instance.setOptionString("ao", "audiotrack,opensles")
-        instance.setOptionString("audio-pitch-correction", "yes")
-
-        // Strict TLS verification using bundled Mozilla CA store
-        instance.setOptionString("tls-verify", "yes")
-        val caFile = ensureCaBundleFile()
-        if (caFile != null) {
-            instance.setOptionString("tls-ca-file", caFile.absolutePath)
-        }
-
-        instance.setOptionString("cache", "yes")
-        instance.setOptionString("cache-on-disk", "no")
-        val cacheDir = ensureFreshDiskCacheDir(appContext)
-        if (cacheDir != null) {
-            instance.setOptionString("demuxer-cache-dir", cacheDir.absolutePath)
-        }
-        instance.setOptionString("demuxer-max-bytes", "64MiB")
-        instance.setOptionString("demuxer-max-back-bytes", "32MiB")
-        instance.setOptionString("stream-buffer-size", "1MiB")
-        instance.setOptionString("network-timeout", "20")
-        instance.setOptionString("sub-auto", "no")
-        instance.setOptionString("sub-font", "Droid Sans Fallback")
-        instance.setOptionString("sub-scale-with-window", "yes")
-        instance.setOptionString("sub-back-color", "#00000000")
-        instance.setOptionString("keep-open", "yes")
-        instance.setOptionString("save-position-on-quit", "no")
-        instance.setOptionString("force-window", "no")
-
-        instance.init()
-        instance.addObserver(eventObserver)
-        instance.addLogObserver(logObserver)
-
-        instance.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-        instance.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-        instance.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-        instance.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-        instance.observeProperty("track-list/count", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-        instance.observeProperty("sub-text", MPVLib.MpvFormat.MPV_FORMAT_STRING)
-        instance.observeProperty("video-params/w", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-        instance.observeProperty("video-params/h", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-        instance.observeProperty("video-params/aspect", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
     }
 
     fun beginStartupTiming(
@@ -361,10 +436,10 @@ class PlayerController(
                 startupTiming = StartupTiming(
                     tapElapsedMs = base,
                     warmMpv = warmMpv,
-                )
+                ),
             )
         }
-        Log.i(STARTUP_TAG, "item_id=$itemId stage=tap ms=0 warm_mpv=$warmMpv")
+        Log.i(STARTUP_TAG, "item_id=$itemId stage=tap ms=0 warm_player=$warmMpv")
     }
 
     fun markPlaybackInfoOk(fromPrefetch: Boolean) {
@@ -376,7 +451,7 @@ class PlayerController(
                 startupTiming = it.startupTiming.copy(
                     playbackInfoOkMs = delta,
                     fromPrefetch = fromPrefetch,
-                )
+                ),
             )
         }
         Log.i(
@@ -419,78 +494,39 @@ class PlayerController(
     }
 
     fun attachSurface(surface: Surface) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            if (surfaceAttached && attachedSurface === surface) return
-            if (surfaceAttached && attachedSurface !== surface) {
-                try {
-                    instance.setPropertyString("vo", "null")
-                    instance.setOptionString("force-window", "no")
-                    instance.detachSurface()
-                } catch (e: Exception) {
-                    Log.w(TAG, "detach previous surface error: ${e.javaClass.simpleName}")
-                } finally {
-                    surfaceAttached = false
-                    attachedSurface = null
-                }
-            }
-            try {
-                instance.attachSurface(surface)
-                instance.setOptionString("force-window", "yes")
-                instance.setPropertyString("vo", currentDecodeMode.vo)
-                attachedSurface = surface
-                surfaceAttached = true
-            } catch (e: Exception) {
-                Log.w(TAG, "attachSurface error: ${e.javaClass.simpleName}")
+        runOnMain {
+            if (released) return@runOnMain
+            attachedSurface = surface
+            val player = exoPlayer ?: return@runOnMain
+            if (surface.isValid) {
+                player.setVideoSurface(surface)
             }
         }
     }
 
     fun setSurfaceSize(width: Int, height: Int, surface: Surface? = null) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released || !surfaceAttached) return
-            if (surface != null && attachedSurface !== surface) return
-            if (width > 0 && height > 0) {
-                try {
-                    instance.setPropertyString("android-surface-size", "${width}x${height}")
-                } catch (_: Exception) {
-                }
-            }
-        }
+        // ExoPlayer automatically adapts to the attached SurfaceView dimensions.
     }
 
-    /**
-     * Safety net for PiP / floating window in FILL mode: if an OEM WindowManager clamps the
-     * SurfaceView dimensions to the container bounds, setting panscan=1.0 prevents mpv (gpu VO)
-     * from letterboxing/pillarboxing and revealing corner watermarks.
-     */
     fun setMiniWindowFillPanscan(enabled: Boolean) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                instance.setPropertyString("panscan", if (enabled) "1.0" else "0.0")
-            } catch (_: Exception) {
+        runOnMain {
+            miniWindowFillCropping = enabled
+            exoPlayer?.videoScalingMode = if (enabled) {
+                C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
+            } else {
+                C.VIDEO_SCALING_MODE_SCALE_TO_FIT
             }
         }
     }
 
     fun detachSurface(surface: Surface? = null) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released || !surfaceAttached) return
-            if (surface != null && attachedSurface !== surface) return
-            try {
-                instance.setPropertyString("vo", "null")
-                instance.setOptionString("force-window", "no")
-                instance.detachSurface()
-            } catch (e: Exception) {
-                Log.w(TAG, "detachSurface error: ${e.javaClass.simpleName}")
-            } finally {
-                surfaceAttached = false
-                attachedSurface = null
+        runOnMain {
+            if (surface != null && attachedSurface !== surface) return@runOnMain
+            attachedSurface = null
+            if (surface != null) {
+                exoPlayer?.clearVideoSurface(surface)
+            } else {
+                exoPlayer?.clearVideoSurface()
             }
         }
     }
@@ -501,14 +537,21 @@ class PlayerController(
         externalSubtitles: List<ExternalSubtitleSpec>,
         authHeader: String,
     ) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
+        runOnMain {
+            if (released) return@runOnMain
+            val player = exoPlayer ?: run {
+                buildPlayerOnMain(currentDecodeMode)
+                exoPlayer
+            } ?: return@runOnMain
+
             lastLoadedUrl = url
             lastAuthHeader = authHeader
             pendingExternalSubs = externalSubtitles
-            fileLoadedOnceForCurrentMedia = false
+            appliedExternalSubUrls = externalSubtitles.map { it.url }
             defaultSubApplied = false
+            subtitleTrackRefs.clear()
+            audioTrackRefs.clear()
+
             updateState {
                 it.copy(
                     isBuffering = true,
@@ -524,271 +567,130 @@ class PlayerController(
                     selectedAudioId = null,
                 )
             }
+
             try {
                 if (authHeader.isNotBlank()) {
-                    instance.setOptionString(
-                        "http-header-fields",
-                        "X-Emby-Authorization: $authHeader",
+                    httpDataSourceFactory.setDefaultRequestProperties(
+                        mapOf("X-Emby-Authorization" to authHeader),
                     )
-                }
-                val initialReadahead = PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec)
-                instance.setPropertyString("demuxer-readahead-secs", initialReadahead)
-                pendingRestoreReadaheadAfterRestart = startPositionSec > 0.0 || customMaxCacheEnabled
-                if (startPositionSec > 1.0) {
-                    instance.setOptionString("start", "+${startPositionSec.toLong()}")
                 } else {
-                    instance.setOptionString("start", "none")
+                    httpDataSourceFactory.setDefaultRequestProperties(emptyMap())
                 }
-                instance.setPropertyBoolean("pause", false)
+
+                // Clear any previous manual track overrides when loading a new media item
+                player.trackSelectionParameters = player.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .build()
+
+                val mediaItem = buildMediaItem(url, externalSubtitles)
+                val startMs = if (startPositionSec > 1.0) (startPositionSec * 1000.0).toLong() else 0L
                 recordLoadfileTiming()
-                instance.command(arrayOf("loadfile", url, "replace"))
+                player.setMediaItem(mediaItem, startMs)
+                player.prepare()
+                player.playWhenReady = true
             } catch (e: Exception) {
-                Log.w(TAG, "loadMedia error: ${e.javaClass.simpleName}")
+                Log.w(TAG, "loadMedia error: ${e.javaClass.simpleName}: ${e.message}")
                 updateState { it.copy(isBuffering = false, errorMessage = "加载媒体失败") }
             }
         }
     }
 
-    /**
-     * Supplies external subtitles downloaded asynchronously (local paths).
-     * If file-loaded already fired, attaches them immediately; otherwise they will be
-     * attached right after MPV_EVENT_FILE_LOADED.
-     */
     fun attachExternalSubtitles(subtitles: List<ExternalSubtitleSpec>) {
         if (subtitles.isEmpty()) return
-        val attachNow: Boolean
-        synchronized(lock) {
+        runOnMain {
+            if (released) return@runOnMain
+            val player = exoPlayer ?: return@runOnMain
+            val url = lastLoadedUrl ?: return@runOnMain
+            val newUrls = subtitles.map { it.url }
+            if (newUrls == appliedExternalSubUrls) return@runOnMain
+
             pendingExternalSubs = subtitles
-            attachNow = fileLoadedOnceForCurrentMedia && !released && mpv != null
-        }
-        if (attachNow) {
-            addSubtitlesToMpv(subtitles)
-            refreshTracksAndMaybeApplyDefaultSub()
+            appliedExternalSubUrls = newUrls
+            defaultSubApplied = false
+            val resumeMs = player.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = player.playWhenReady
+            val currentSpeed = player.playbackParameters
+            try {
+                val mediaItem = buildMediaItem(url, subtitles)
+                player.setMediaItem(mediaItem, resumeMs)
+                player.playbackParameters = currentSpeed
+                player.prepare()
+                player.playWhenReady = wasPlaying
+            } catch (e: Exception) {
+                Log.w(TAG, "attachExternalSubtitles failed: ${e.javaClass.simpleName}")
+            }
         }
     }
 
     fun switchDecodeMode(mode: DecodeMode) {
-        val resumeSec = currentPosition()
-        val urlToReload: String?
-        val subsToReload: List<ExternalSubtitleSpec>
-        val authToReload: String
-        synchronized(lock) {
-            if (currentDecodeMode == mode) return
+        runOnMain {
+            if (released || currentDecodeMode == mode) return@runOnMain
+            val resumeSec = (exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L) / 1000.0
+            val savedSpeed = exoPlayer?.playbackParameters?.speed?.toDouble() ?: _state.value.playbackSpeed
             currentDecodeMode = mode
             updateState { it.copy(decodeMode = mode, overlaySubtitleText = "") }
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                if (surfaceAttached) {
-                    instance.setPropertyString("vo", "null")
-                }
-                instance.setPropertyString("hwdec", mode.hwdec)
-                if (surfaceAttached) {
-                    instance.setPropertyString("vo", mode.vo)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "switchDecodeMode prop error: ${e.javaClass.simpleName}")
+            buildPlayerOnMain(mode)
+            exoPlayer?.setPlaybackParameters(PlaybackParameters(savedSpeed.toFloat()))
+            val url = lastLoadedUrl
+            if (!url.isNullOrBlank()) {
+                loadMedia(
+                    url = url,
+                    startPositionSec = resumeSec,
+                    externalSubtitles = pendingExternalSubs,
+                    authHeader = lastAuthHeader,
+                )
             }
-            urlToReload = lastLoadedUrl
-            subsToReload = pendingExternalSubs
-            authToReload = lastAuthHeader
-        }
-        if (!urlToReload.isNullOrBlank()) {
-            loadMedia(
-                url = urlToReload,
-                startPositionSec = resumeSec,
-                externalSubtitles = subsToReload,
-                authHeader = authToReload,
-            )
         }
     }
 
     fun startPrerollPaused(url: String, startPositionSec: Double) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            prerollFileLoadedFlag = false
-            pendingRestoreReadaheadAfterRestart = startPositionSec > 0.0 || customMaxCacheEnabled
-            try {
-                instance.setPropertyString("vo", "null")
-                instance.setPropertyString(
-                    "demuxer-readahead-secs",
-                    PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec),
-                )
-                instance.setOptionString("start", if (startPositionSec > 1.0) "+${startPositionSec.toLong()}" else "none")
-                instance.setPropertyBoolean("pause", true)
-                instance.command(arrayOf("loadfile", url, "replace"))
-            } catch (_: Exception) {
-            }
-        }
+        // Prewarming is handled at the byte level by LocalStreamProxy; no-op here.
     }
-
-    /**
-     * 0.3.2 按网络类型动态配置播放器最大缓存（150M ~ 4G）：
-     * 开启时使用磁盘缓存目录（cache-on-disk=yes），避免大缓存撑爆内存，并在退出播放后彻底清除。
-     */
-    fun applyPlaybackCachePolicy(enabled: Boolean, maxCacheMb: Int) {
-        synchronized(lock) {
-            customMaxCacheEnabled = enabled
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                if (enabled && maxCacheMb > 0) {
-                    val dir = ensureFreshDiskCacheDir(appContext)
-                    if (dir != null) {
-                        instance.setPropertyString("demuxer-cache-dir", dir.absolutePath)
-                    }
-                    val backMb = (maxCacheMb / 4).coerceIn(32, 512)
-                    instance.setPropertyString("cache-on-disk", "yes")
-                    instance.setPropertyString("demuxer-max-bytes", "${maxCacheMb}MiB")
-                    instance.setPropertyString("demuxer-max-back-bytes", "${backMb}MiB")
-                    pendingRestoreReadaheadAfterRestart = true
-                    Log.i(TAG, "applyPlaybackCachePolicy: enabled=true max=${maxCacheMb}MiB back=${backMb}MiB")
-                } else {
-                    instance.setPropertyString("cache-on-disk", "no")
-                    instance.setPropertyString("demuxer-max-bytes", "64MiB")
-                    instance.setPropertyString("demuxer-max-back-bytes", "32MiB")
-                    Log.i(TAG, "applyPlaybackCachePolicy: enabled=false (default 64MiB)")
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "applyPlaybackCachePolicy failed", e)
-            }
-        }
-    }
-
-    private fun restoreReadaheadIfDeferred() {
-        if (!pendingRestoreReadaheadAfterRestart) return
-        pendingRestoreReadaheadAfterRestart = false
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                val targetSecs = if (customMaxCacheEnabled) {
-                    "3600"
-                } else {
-                    PlaybackReadaheadPolicy.NORMAL_READAHEAD_SECS
-                }
-                instance.setPropertyString("demuxer-readahead-secs", targetSecs)
-                Log.i(STARTUP_TAG, "item_id=$startupItemId stage=resume-readahead-restored secs=$targetSecs")
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    fun isPrerollFileLoaded(): Boolean = prerollFileLoadedFlag
 
     fun stopPlayback() {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            prerollFileLoadedFlag = false
-            try {
-                instance.command(arrayOf("stop"))
-            } catch (_: Exception) {
-            }
+        runOnMain {
+            if (released) return@runOnMain
+            exoPlayer?.stop()
+            exoPlayer?.clearMediaItems()
         }
     }
 
-    fun readCacheSpeedBytesPerSec(): Double {
-        synchronized(lock) {
-            val instance = mpv
-            if (instance == null || released) return 0.0
-            return (safeDouble(instance, "cache-speed") ?: 0.0).coerceAtLeast(0.0)
-        }
+    fun applyPlaybackCachePolicy(enabled: Boolean, maxCacheMb: Int) {
+        // Media3 manages streaming memory buffers via DefaultLoadControl;
+        // byte-level read-ahead caching is handled by LocalStreamProxy.
     }
 
-    /**
-     * 读取 mpv 当前前向已缓冲到的绝对时间点（秒），用于播放进度条实时展示缓存进度。
-     * 优先读取 demuxer-cache-time，未就绪时回退 time-pos + demuxer-cache-duration。
-     */
-    fun readBufferedEndSec(): Double {
-        synchronized(lock) {
-            val instance = mpv
-            if (instance == null || released) return 0.0
-            val cacheTime = safeDouble(instance, "demuxer-cache-time")
-            if (cacheTime != null && cacheTime > 0.0) {
-                return cacheTime
-            }
-            val pos = (safeDouble(instance, "time-pos") ?: _state.value.positionSec).coerceAtLeast(0.0)
-            val cacheDur = (safeDouble(instance, "demuxer-cache-duration") ?: 0.0).coerceAtLeast(0.0)
-            return pos + cacheDur
-        }
-    }
+    fun readBufferedEndSec(): Double = cachedBufferedEndSec
 
-    fun readDiagnostics(): PlayerDiagnostics {
-        synchronized(lock) {
-            val instance = mpv
-            if (instance == null || released) return PlayerDiagnostics()
-            val pssMb = Debug.getPss() / 1024.0
-            val (fwMb, bwMb) = parseCacheStateMb(safeString(instance, "demuxer-cache-state"))
-            return PlayerDiagnostics(
-                hwdecCurrent = safeString(instance, "hwdec-current").orEmpty().ifBlank { "no" },
-                videoCodec = safeString(instance, "video-codec").orEmpty().ifBlank { "-" },
-                width = safeInt(instance, "video-params/w") ?: 0,
-                height = safeInt(instance, "video-params/h") ?: 0,
-                containerFps = safeDouble(instance, "container-fps") ?: 0.0,
-                estimatedVfFps = safeDouble(instance, "estimated-vf-fps") ?: 0.0,
-                avsync = safeDouble(instance, "avsync") ?: 0.0,
-                currentAo = safeString(instance, "current-ao").orEmpty().ifBlank { "-" },
-                audioSampleRate = safeInt(instance, "audio-params/samplerate") ?: 0,
-                frameDropCount = safeInt(instance, "frame-drop-count") ?: 0,
-                decoderFrameDropCount = safeInt(instance, "decoder-frame-drop-count") ?: 0,
-                cacheDurationSec = safeDouble(instance, "demuxer-cache-duration") ?: 0.0,
-                cacheSpeedBytesPerSec = safeDouble(instance, "cache-speed") ?: 0.0,
-                pssMb = pssMb,
-                forwardCacheMb = fwMb,
-                backwardCacheMb = bwMb,
-            )
-        }
-    }
+    fun readCacheSpeedBytesPerSec(): Double = cachedSpeedBytesPerSec
 
-    private fun parseCacheStateMb(rawJson: String?): Pair<Double, Double> {
-        if (rawJson.isNullOrBlank()) return 0.0 to 0.0
-        return try {
-            val obj = Json.parseToJsonElement(rawJson).jsonObject
-            val fw = obj["fw-bytes"]?.jsonPrimitive?.longOrNull ?: 0L
-            val total = obj["total-bytes"]?.jsonPrimitive?.longOrNull ?: fw
-            val bw = max(0L, total - fw)
-            (fw / (1024.0 * 1024.0)) to (bw / (1024.0 * 1024.0))
-        } catch (_: Exception) {
-            0.0 to 0.0
-        }
-    }
+    fun readDiagnostics(): PlayerDiagnostics = cachedDiagnostics
 
-    // --- Public playback control API (reserved for Step 2 watch-together sync) ---
+    // --- Public playback control API ---
 
     fun play() {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                instance.setPropertyBoolean("pause", false)
-            } catch (_: Exception) {
-            }
+        runOnMain {
+            if (released) return@runOnMain
+            exoPlayer?.playWhenReady = true
         }
     }
 
     fun pause() {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                instance.setPropertyBoolean("pause", true)
-            } catch (_: Exception) {
-            }
+        runOnMain {
+            if (released) return@runOnMain
+            exoPlayer?.playWhenReady = false
         }
     }
 
     fun setSpeed(speed: Double) {
         val clamped = speed.coerceIn(0.25, 4.0)
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                instance.setPropertyDouble("speed", clamped)
-                updateState { it.copy(playbackSpeed = clamped) }
-            } catch (_: Exception) {
-            }
+        updateState { it.copy(playbackSpeed = clamped) }
+        runOnMain {
+            if (released) return@runOnMain
+            exoPlayer?.setPlaybackParameters(PlaybackParameters(clamped.toFloat()))
         }
     }
 
@@ -797,54 +699,25 @@ class PlayerController(
         framedropDecoder: Boolean,
         displayDesync: Boolean,
     ) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                if (boostActive) {
-                    // MediaCodec 硬解下 framedrop=decoder+vo 会触发 AVDISCARD_NONREF 导致解码停顿成慢动作，
-                    // 仅软解模式允许 decoder+vo，硬解一律保持 framedrop=vo。
-                    if (framedropDecoder && currentDecodeMode == DecodeMode.SW) {
-                        instance.setPropertyString("framedrop", "decoder+vo")
-                    } else {
-                        instance.setPropertyString("framedrop", "vo")
-                    }
-                    if (displayDesync) {
-                        instance.setPropertyString("video-sync", "display-desync")
-                    }
-                } else {
-                    instance.setPropertyString("framedrop", "vo")
-                    instance.setPropertyString("video-sync", "audio")
-                }
-            } catch (_: Exception) {
-            }
-        }
+        // Media3 MediaCodecVideoRenderer automatically raises MediaCodec KEY_OPERATING_RATE
+        // and drops late output buffers on speed changes; no extra mpv options needed.
     }
 
-    fun readAudioPts(): Double {
-        synchronized(lock) {
-            val instance = mpv
-            if (instance == null || released) return currentPosition()
-            val pts = safeDouble(instance, "audio-pts")
-            return if (pts != null && pts.isFinite() && pts > 0.0) pts else currentPosition()
-        }
-    }
+    fun readAudioPts(): Double = currentPosition()
 
     fun seekTo(seconds: Double) {
         seekTo(seconds, exact = true)
     }
 
     fun seekTo(seconds: Double, exact: Boolean) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            val target = max(0.0, seconds)
-            val mode = if (exact) "absolute+exact" else "absolute+keyframes"
-            try {
-                instance.command(arrayOf("seek", target.toString(), mode))
-                updateState { it.copy(positionSec = target) }
-            } catch (_: Exception) {
-            }
+        val targetSec = max(0.0, seconds)
+        val targetMs = (targetSec * 1000.0).toLong()
+        updateState { it.copy(positionSec = targetSec) }
+        runOnMain {
+            if (released) return@runOnMain
+            val player = exoPlayer ?: return@runOnMain
+            player.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
+            player.seekTo(targetMs)
         }
     }
 
@@ -876,198 +749,192 @@ class PlayerController(
     // --- Track selection ---
 
     fun selectSubtitle(trackId: Int?) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                if (trackId == null) {
-                    instance.setPropertyString("sid", "no")
-                    updateState { it.copy(overlaySubtitleText = "") }
-                } else {
-                    instance.setPropertyInt("sid", trackId)
-                }
-            } catch (_: Exception) {
+        runOnMain {
+            if (released) return@runOnMain
+            val player = exoPlayer ?: return@runOnMain
+            if (trackId == null) {
+                player.trackSelectionParameters = player.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .build()
+                updateState { it.copy(overlaySubtitleText = "", selectedSubtitleId = null) }
+            } else {
+                val ref = subtitleTrackRefs[trackId] ?: return@runOnMain
+                player.trackSelectionParameters = player.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(TrackSelectionOverride(ref.mediaTrackGroup, ref.trackIndex))
+                    .build()
             }
         }
-        refreshTracksOnly()
     }
 
     fun selectAudioTrack(trackId: Int) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            try {
-                instance.setPropertyInt("aid", trackId)
-            } catch (_: Exception) {
-            }
+        runOnMain {
+            if (released) return@runOnMain
+            val player = exoPlayer ?: return@runOnMain
+            val ref = audioTrackRefs[trackId] ?: return@runOnMain
+            player.trackSelectionParameters = player.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .setOverrideForType(TrackSelectionOverride(ref.mediaTrackGroup, ref.trackIndex))
+                .build()
         }
-        refreshTracksOnly()
     }
 
-    private fun onFileLoaded() {
-        val extSubs: List<ExternalSubtitleSpec>
-        synchronized(lock) {
-            if (released || mpv == null) return
-            fileLoadedOnceForCurrentMedia = true
-            extSubs = pendingExternalSubs
-        }
-        if (extSubs.isNotEmpty()) {
-            addSubtitlesToMpv(extSubs)
-        }
-        refreshTracksAndMaybeApplyDefaultSub()
-    }
+    private fun refreshTracksOnMain(tracks: Tracks) {
+        val subs = mutableListOf<TrackOption>()
+        val audios = mutableListOf<TrackOption>()
+        subtitleTrackRefs.clear()
+        audioTrackRefs.clear()
 
-    private fun addSubtitlesToMpv(extSubs: List<ExternalSubtitleSpec>) {
-        synchronized(lock) {
-            val instance = mpv ?: return
-            if (released) return
-            for (sub in extSubs) {
-                try {
-                    val cmd = mutableListOf("sub-add", sub.url, "auto", sub.title)
-                    if (!sub.language.isNullOrBlank()) {
-                        cmd.add(sub.language)
+        var nextSubId = 1
+        var nextAudioId = 1
+        var selectedSubId: Int? = null
+        var selectedAudioId: Int? = null
+
+        for (group in tracks.groups) {
+            when (group.type) {
+                C.TRACK_TYPE_TEXT -> {
+                    for (i in 0 until group.length) {
+                        val fmt = group.getTrackFormat(i)
+                        val id = nextSubId++
+                        val isSelected = group.isTrackSelected(i)
+                        val lang = fmt.language?.takeIf { it.isNotBlank() && it != "und" }
+                        val codec = shortCodecName(fmt.sampleMimeType)
+                        val label = fmt.label?.takeIf { it.isNotBlank() } ?: buildTrackLabel(lang, codec, id)
+                        val isExt = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0 &&
+                            pendingExternalSubs.any { it.title == fmt.label }
+                        subtitleTrackRefs[id] = TrackRef(group.mediaTrackGroup, i)
+                        subs.add(
+                            TrackOption(
+                                id = id,
+                                title = label,
+                                language = lang,
+                                isExternal = isExt,
+                                isSelected = isSelected,
+                                codec = codec,
+                            ),
+                        )
+                        if (isSelected) selectedSubId = id
                     }
-                    instance.command(cmd.toTypedArray())
-                } catch (e: Exception) {
-                    Log.w(TAG, "sub-add failed: ${e.javaClass.simpleName}")
+                }
+                C.TRACK_TYPE_AUDIO -> {
+                    for (i in 0 until group.length) {
+                        val fmt = group.getTrackFormat(i)
+                        val id = nextAudioId++
+                        val isSelected = group.isTrackSelected(i)
+                        val lang = fmt.language?.takeIf { it.isNotBlank() && it != "und" }
+                        val codec = shortCodecName(fmt.sampleMimeType)
+                        val label = fmt.label?.takeIf { it.isNotBlank() } ?: buildTrackLabel(lang, codec, id)
+                        audioTrackRefs[id] = TrackRef(group.mediaTrackGroup, i)
+                        audios.add(
+                            TrackOption(
+                                id = id,
+                                title = label,
+                                language = lang,
+                                isExternal = false,
+                                isSelected = isSelected,
+                                codec = codec,
+                            ),
+                        )
+                        if (isSelected) selectedAudioId = id
+                    }
                 }
             }
         }
-    }
 
-    private fun refreshTracksAndMaybeApplyDefaultSub() {
-        val (subs, audios, selectedSub, selectedAudio) = readTracksFromMpv()
-        var finalSelectedSub = selectedSub
+        var finalSelectedSub = selectedSubId
         if (!defaultSubApplied && subs.isNotEmpty()) {
             defaultSubApplied = true
             val preferred = SubtitleSelector.selectDefaultChineseSubtitle(subs)
-            if (preferred != null) {
-                synchronized(lock) {
-                    val instance = mpv
-                    if (instance != null && !released) {
-                        try {
-                            instance.setPropertyInt("sid", preferred.id)
-                            finalSelectedSub = preferred.id
-                        } catch (_: Exception) {
-                        }
-                    }
+            if (preferred != null && preferred.id != selectedSubId) {
+                val ref = subtitleTrackRefs[preferred.id]
+                val player = exoPlayer
+                if (ref != null && player != null) {
+                    player.trackSelectionParameters = player.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(ref.mediaTrackGroup, ref.trackIndex))
+                        .build()
+                    finalSelectedSub = preferred.id
                 }
             }
         }
+
         val updatedSubs = subs.map { it.copy(isSelected = it.id == finalSelectedSub) }
         updateState {
             it.copy(
-                isReady = true,
                 subtitleTracks = updatedSubs,
                 audioTracks = audios,
                 selectedSubtitleId = finalSelectedSub,
-                selectedAudioId = selectedAudio,
+                selectedAudioId = selectedAudioId,
             )
         }
     }
 
-    private fun refreshTracksOnly() {
-        val (subs, audios, selectedSub, selectedAudio) = readTracksFromMpv()
-        updateState {
-            it.copy(
-                subtitleTracks = subs,
-                audioTracks = audios,
-                selectedSubtitleId = selectedSub,
-                selectedAudioId = selectedAudio,
-            )
+    private fun buildMediaItem(
+        url: String,
+        externalSubtitles: List<ExternalSubtitleSpec>,
+    ): MediaItem {
+        val builder = MediaItem.Builder().setUri(Uri.parse(url))
+        if (externalSubtitles.isNotEmpty()) {
+            val subConfigs = externalSubtitles.mapNotNull { sub ->
+                val raw = sub.url.trim()
+                if (raw.isEmpty()) return@mapNotNull null
+                val uri = if (raw.startsWith("http://") || raw.startsWith("https://")) {
+                    Uri.parse(raw)
+                } else {
+                    Uri.fromFile(File(raw))
+                }
+                MediaItem.SubtitleConfiguration.Builder(uri)
+                    .setMimeType(guessSubtitleMimeType(raw))
+                    .setLabel(sub.title)
+                    .apply {
+                        if (!sub.language.isNullOrBlank()) {
+                            setLanguage(sub.language)
+                        }
+                    }
+                    .build()
+            }
+            builder.setSubtitleConfigurations(subConfigs)
+        }
+        return builder.build()
+    }
+
+    private fun guessSubtitleMimeType(pathOrUrl: String): String {
+        val clean = pathOrUrl.substringBefore("?").lowercase()
+        return when {
+            clean.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+            clean.endsWith(".ass") || clean.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+            clean.endsWith(".ttml") || clean.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
+            else -> MimeTypes.APPLICATION_SUBRIP
         }
     }
 
-    private data class TrackSnapshot(
-        val subs: List<TrackOption>,
-        val audios: List<TrackOption>,
-        val selectedSubId: Int?,
-        val selectedAudioId: Int?,
-    )
-
-    private fun readTracksFromMpv(): TrackSnapshot {
-        synchronized(lock) {
-            val instance = mpv ?: return TrackSnapshot(emptyList(), emptyList(), null, null)
-            if (released) return TrackSnapshot(emptyList(), emptyList(), null, null)
-
-            val count = try {
-                instance.getPropertyInt("track-list/count") ?: 0
-            } catch (_: Exception) {
-                0
-            }
-            val subs = mutableListOf<TrackOption>()
-            val audios = mutableListOf<TrackOption>()
-            var selectedSub: Int? = null
-            var selectedAudio: Int? = null
-
-            for (i in 0 until count) {
-                val type = safeString(instance, "track-list/$i/type") ?: continue
-                val id = safeInt(instance, "track-list/$i/id") ?: continue
-                val title = safeString(instance, "track-list/$i/title").orEmpty()
-                val lang = safeString(instance, "track-list/$i/lang")
-                val isExternal = safeBool(instance, "track-list/$i/external")
-                val isSelected = safeBool(instance, "track-list/$i/selected")
-                val codec = safeString(instance, "track-list/$i/codec")
-
-                val displayTitle = title.ifBlank {
-                    when {
-                        !lang.isNullOrBlank() && !codec.isNullOrBlank() ->
-                            "${lang.uppercase()} (${codec.uppercase()})"
-                        !lang.isNullOrBlank() -> lang.uppercase()
-                        !codec.isNullOrBlank() -> codec.uppercase()
-                        else -> "轨道 #$id"
-                    }
-                }
-                val option = TrackOption(
-                    id = id,
-                    title = displayTitle,
-                    language = lang,
-                    isExternal = isExternal,
-                    isSelected = isSelected,
-                    codec = codec,
-                )
-                when (type) {
-                    "sub" -> {
-                        subs.add(option)
-                        if (isSelected) selectedSub = id
-                    }
-                    "audio" -> {
-                        audios.add(option)
-                        if (isSelected) selectedAudio = id
-                    }
-                }
-            }
-            return TrackSnapshot(subs, audios, selectedSub, selectedAudio)
+    private fun shortCodecName(mimeType: String?): String? {
+        if (mimeType.isNullOrBlank()) return null
+        val sub = mimeType.substringAfter('/', mimeType).lowercase()
+        return when (sub) {
+            "x-subrip" -> "srt"
+            "x-ssa" -> "ass"
+            "vtt" -> "vtt"
+            "pgs" -> "pgs"
+            "mp4a-latm" -> "aac"
+            "eac3-joc" -> "eac3"
+            "vnd.dts" -> "dts"
+            "vnd.dts.hd" -> "dts-hd"
+            else -> sub
         }
     }
 
-    private fun safeString(instance: MPVLib, prop: String): String? =
-        try {
-            instance.getPropertyString(prop)
-        } catch (_: Exception) {
-            null
-        }
-
-    private fun safeInt(instance: MPVLib, prop: String): Int? =
-        try {
-            instance.getPropertyInt(prop)
-        } catch (_: Exception) {
-            null
-        }
-
-    private fun safeDouble(instance: MPVLib, prop: String): Double? =
-        try {
-            instance.getPropertyDouble(prop)
-        } catch (_: Exception) {
-            null
-        }
-
-    private fun safeBool(instance: MPVLib, prop: String): Boolean =
-        try {
-            instance.getPropertyBoolean(prop) == true
-        } catch (_: Exception) {
-            false
-        }
+    private fun buildTrackLabel(lang: String?, codec: String?, id: Int): String = when {
+        !lang.isNullOrBlank() && !codec.isNullOrBlank() -> "${lang.uppercase()} (${codec.uppercase()})"
+        !lang.isNullOrBlank() -> lang.uppercase()
+        !codec.isNullOrBlank() -> codec.uppercase()
+        else -> "轨道 #$id"
+    }
 
     private fun updateState(transform: (PlayerState) -> PlayerState) {
         val next = transform(_state.value)
@@ -1077,44 +944,24 @@ class PlayerController(
     }
 
     fun release() {
-        synchronized(lock) {
-            if (released) return
-            released = true
-            stateListener = null
-            val instance = mpv
-            mpv = null
-            if (instance != null) {
-                try {
-                    instance.removeObserver(eventObserver)
-                    instance.removeLogObserver(logObserver)
-                } catch (_: Exception) {
-                }
-                if (surfaceAttached) {
-                    try {
-                        instance.setPropertyString("vo", "null")
-                        instance.detachSurface()
-                    } catch (_: Exception) {
-                    }
-                    surfaceAttached = false
-                }
-                try {
-                    instance.destroy()
-                } catch (_: Exception) {
-                }
-            }
+        released = true
+        stateListener = null
+        mainHandler.removeCallbacks(positionTicker)
+        runOnMain {
+            attachedSurface = null
+            releasePlayerInstanceOnMain()
         }
-        // 0.3.2 退出播放后立即清除本次播放器磁盘缓存
         clearDiskCache(appContext)
     }
 
     companion object {
         private const val TAG = "PlayerController"
         private const val STARTUP_TAG = "LgStartup"
-        private const val CA_ASSET_NAME = "cacert.pem"
-        private const val MPV_DISK_CACHE_DIR = "mpv-play-cache"
+        private const val POSITION_POLL_MS = 250L
+        private const val PLAY_CACHE_DIR = "mpv-play-cache"
 
         fun ensureFreshDiskCacheDir(context: Context): File? = try {
-            val dir = File(context.applicationContext.cacheDir, MPV_DISK_CACHE_DIR)
+            val dir = File(context.applicationContext.cacheDir, PLAY_CACHE_DIR)
             if (dir.exists()) {
                 dir.deleteRecursively()
             }
@@ -1126,7 +973,7 @@ class PlayerController(
 
         fun clearDiskCache(context: Context) {
             try {
-                val dir = File(context.applicationContext.cacheDir, MPV_DISK_CACHE_DIR)
+                val dir = File(context.applicationContext.cacheDir, PLAY_CACHE_DIR)
                 if (dir.exists()) {
                     dir.deleteRecursively()
                 }

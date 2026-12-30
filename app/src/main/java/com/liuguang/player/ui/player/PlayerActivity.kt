@@ -148,8 +148,6 @@ import com.liuguang.player.player.PlayerDiagnostics
 import com.liuguang.player.player.PlayerGestureMath
 import com.liuguang.player.player.ProgressReportPolicy
 import com.liuguang.player.player.ProxyConnectionStats
-import com.liuguang.player.player.SpeedMonitorSample
-import com.liuguang.player.player.SpeedSyncGuard
 import com.liuguang.player.player.StallDetector
 import com.liuguang.player.player.StartupTiming
 import com.liuguang.player.player.VideoAspectCalculator
@@ -162,7 +160,6 @@ import com.liuguang.player.player.watchparty.WatchRoomSnapshot
 import com.liuguang.player.player.watchparty.WatchRoomUiEvent
 import com.liuguang.player.ui.components.NetworkErrorView
 import com.liuguang.player.ui.theme.LiuguangTheme
-import dev.jdtech.mpv.MPVLib
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -234,8 +231,13 @@ class PlayerActivity : ComponentActivity() {
     private val showDiagnosticsState = mutableStateOf(false)
     private val aspectModeState = mutableStateOf(VideoAspectMode.FIT)
     private val speedSession = PlaybackSpeedSession(1.0)
-    private val speedSyncGuard = SpeedSyncGuard()
     private val baseSpeedState = mutableDoubleStateOf(1.0)
+
+    private fun readPreferredLongPressSpeed(): Double {
+        val raw = getSharedPreferences("lg_player_prefs", Context.MODE_PRIVATE)
+            .getString("long_press_speed", "2.0")
+        return raw?.toDoubleOrNull()?.coerceIn(1.5, 3.0) ?: PlaybackSpeedSession.DEFAULT_LONG_PRESS_SPEED
+    }
     private val speedFramedropDecoderState = mutableStateOf(false)
     private val speedDisplayDesyncState = mutableStateOf(false)
     private val fallbackBannerState = mutableStateOf<String?>(null)
@@ -1568,36 +1570,6 @@ class PlayerActivity : ComponentActivity() {
         LaunchedEffect(state.startupTiming.firstFrameMs, state.decodeMode) {
             if (state.startupTiming.firstFrameMs != null) {
                 onFirstFrameRendered()
-                // Auto-fallback check #1: ONLY after first frame rendered, if hwdec-current is "no" or empty
-                if (state.decodeMode == DecodeMode.HW_EMBED && !app.sessionStore.isDecodeModeUserSelected()) {
-                    val diag = controller.readDiagnostics()
-                    val decision = DecodeFallbackPolicy.evaluateAfterFirstFrame(
-                        currentMode = state.decodeMode,
-                        userManuallySelected = app.sessionStore.isDecodeModeUserSelected(),
-                        firstFrameRendered = true,
-                        hwdecCurrent = diag.hwdecCurrent,
-                        itemId = itemId,
-                        lastFailedItemId = app.sessionStore.getLastFailedHwEmbedItemId(),
-                    )
-                    onApplyFallbackDecision(decision)
-                }
-            }
-        }
-
-        // Auto-switch HW_EMBED -> HW_COPY (session-only) when a PGS/ASS complex subtitle is active
-        LaunchedEffect(state.selectedSubtitleId, state.subtitleTracks, state.decodeMode) {
-            val activeSubId = state.selectedSubtitleId ?: return@LaunchedEffect
-            val activeSub = state.subtitleTracks.firstOrNull { it.id == activeSubId } ?: return@LaunchedEffect
-            if (
-                DecodeFallbackPolicy.shouldSwitchToGpuForSubtitle(
-                    currentMode = state.decodeMode,
-                    userManuallySelected = app.sessionStore.isDecodeModeUserSelected(),
-                    selectedSubtitleCodec = activeSub.codec,
-                )
-            ) {
-                controller.switchDecodeMode(DecodeMode.HW_COPY)
-                val codecTag = activeSub.codec?.uppercase()?.takeIf { it.isNotBlank() } ?: "特效"
-                fallbackBannerState.value = "检测到 $codecTag 字幕，已自动切换兼容渲染"
             }
         }
 
@@ -1618,19 +1590,7 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
-        // Auto-fallback check #2: genuine VO / mediacodec_embed init failure (error code or error log)
-        LaunchedEffect(state.lastEndFileError, state.voInitErrorDetected, state.decodeMode) {
-            val isVoErr = state.voInitErrorDetected ||
-                state.lastEndFileError == MPVLib.MpvError.MPV_ERROR_VO_INIT_FAILED
-            if (!isVoErr) return@LaunchedEffect
-            val decision = DecodeFallbackPolicy.evaluateOnVoError(
-                currentMode = state.decodeMode,
-                userManuallySelected = app.sessionStore.isDecodeModeUserSelected(),
-                itemId = itemId,
-                lastFailedItemId = app.sessionStore.getLastFailedHwEmbedItemId(),
-            )
-            onApplyFallbackDecision(decision)
-        }
+        // Media3 handles decoder fallback natively via DefaultRenderersFactory.setEnableDecoderFallback(true).
 
         LaunchedEffect(fallbackBanner) {
             if (!fallbackBanner.isNullOrBlank()) {
@@ -1695,54 +1655,8 @@ class PlayerActivity : ComponentActivity() {
         val currentFramedropDecoder by rememberUpdatedState(speedFramedropDecoder)
         val currentDisplayDesync by rememberUpdatedState(speedDisplayDesync)
 
-        // Speed-up A/V sync guard: polls every 500ms while speed > 1.0x
-        LaunchedEffect(state.playbackSpeed > 1.01) {
-            if (state.playbackSpeed <= 1.01) {
-                speedTargetFps = 0.0
-                return@LaunchedEffect
-            }
-            while (isActive) {
-                delay(500L)
-                val activeSpd = speedSession.activeSpeed
-                if (activeSpd <= 1.01) break
-                val diag = controller.readDiagnostics()
-                val audioPts = controller.readAudioPts()
-                val action = speedSyncGuard.evaluateTick(
-                    SpeedMonitorSample(
-                        avsyncSec = diag.avsync,
-                        audioPtsSec = audioPts,
-                        estimatedVfFps = diag.estimatedVfFps,
-                        containerFps = diag.containerFps,
-                        activeSpeed = activeSpd,
-                        nowMs = SystemClock.elapsedRealtime(),
-                    )
-                )
-                speedCatchUpCount = action.catchUpCount
-                speedTargetFps = action.targetFps
-                if (action.shouldCatchUpSeek) {
-                    // 失控兜底才走到这：必须 exact，关键帧 seek 会先退回最近关键帧、跳得更远
-                    controller.seekTo(action.catchUpTargetSec, exact = true)
-                }
-                if (action.downgradedSpeed != null) {
-                    val newSpd = if (speedSession.isLongPressActive) {
-                        speedSession.overrideLongPressSpeed(action.downgradedSpeed)
-                    } else {
-                        speedSession.setBaseSpeed(action.downgradedSpeed).also {
-                            baseSpeedState.doubleValue = it
-                        }
-                    }
-                    controller.setSpeed(newSpd)
-                    if (!action.downgradeNotice.isNullOrBlank()) {
-                        if (speedSession.isLongPressActive) {
-                            longPressSpeedText = action.downgradeNotice
-                        } else {
-                            aspectToastText = action.downgradeNotice
-                            aspectToastSeq++
-                        }
-                    }
-                }
-            }
-        }
+        // Media3 MediaCodecVideoRenderer dynamically scales KEY_OPERATING_RATE on speed changes;
+        // no artificial client-side speed downgrade needed.
 
         LaunchedEffect(aspectToastSeq) {
             if (aspectToastSeq > 0) {
@@ -2038,14 +1952,8 @@ class PlayerActivity : ComponentActivity() {
                                             }
                                             longPressActive = true
                                             longPressAnchorX = lastPos.x
-                                            speedSyncGuard.onLongPressStart()
-                                            val startSpd = speedSyncGuard.initialLongPressSpeed()
+                                            val startSpd = readPreferredLongPressSpeed()
                                             val spd = speedSession.startLongPress(startSpd)
-                                            controller.applySpeedBoostOptions(
-                                                boostActive = true,
-                                                framedropDecoder = currentFramedropDecoder,
-                                                displayDesync = currentDisplayDesync,
-                                            )
                                             controller.setSpeed(spd)
                                             onEmitHostState("speed", null, null, spd)
                                             longPressSpeedText = formatSpeedBadge(spd)
@@ -2120,21 +2028,7 @@ class PlayerActivity : ComponentActivity() {
                                         if (!change.pressed) {
                                             val restored = speedSession.endLongPress()
                                             controller.setSpeed(restored)
-                                            controller.applySpeedBoostOptions(
-                                                boostActive = restored > 1.01,
-                                                framedropDecoder = currentFramedropDecoder,
-                                                displayDesync = currentDisplayDesync,
-                                            )
-                                            val releaseDiag = controller.readDiagnostics()
-                                            val alignTarget = speedSyncGuard.evaluateReleaseAlign(
-                                                avsyncSec = releaseDiag.avsync,
-                                                audioPtsSec = controller.readAudioPts(),
-                                                fallbackPosSec = controller.currentPosition(),
-                                            )
-                                            if (alignTarget != null) {
-                                                controller.seekTo(alignTarget, exact = true)
-                                            }
-                                            onEmitHostState("speed", alignTarget, null, restored)
+                                            onEmitHostState("speed", null, null, restored)
                                             longPressSpeedText = null
                                             longPressActive = false
                                             break
@@ -2144,15 +2038,11 @@ class PlayerActivity : ComponentActivity() {
                                             dxFromAnchorPx = lastPos.x - longPressAnchorX,
                                             stepPx = longPressStepPx,
                                         )
-                                        val clampedSpd = speedSyncGuard.clampRequestedSpeed(draggedSpd)
-                                        if (clampedSpd != draggedSpd) {
-                                            speedSession.overrideLongPressSpeed(clampedSpd)
-                                        }
-                                        if (clampedSpd != prevSpd) {
+                                        if (draggedSpd != prevSpd) {
                                             window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                            controller.setSpeed(clampedSpd)
-                                            onEmitHostState("speed", null, null, clampedSpd)
-                                            longPressSpeedText = formatSpeedBadge(clampedSpd)
+                                            controller.setSpeed(draggedSpd)
+                                            onEmitHostState("speed", null, null, draggedSpd)
+                                            longPressSpeedText = formatSpeedBadge(draggedSpd)
                                         }
                                     } else {
                                         val event = awaitPointerEvent()
@@ -2336,8 +2226,8 @@ class PlayerActivity : ComponentActivity() {
                 PlayerAspectToastPill(label = aspectToastText.orEmpty())
             }
 
-            // Software overlay subtitle for mediacodec_embed mode ("硬解+") — 无背景框，仅保留文字阴影保证清晰度
-            if (state.decodeMode == DecodeMode.HW_EMBED && state.overlaySubtitleText.isNotBlank()) {
+            // Subtitle overlay driven by Media3 Player.Listener.onCues — 无背景框，仅保留文字阴影保证清晰度
+            if (state.overlaySubtitleText.isNotBlank()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
